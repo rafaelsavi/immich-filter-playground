@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The version is centrally maintained in `pyproject.toml` and injected into Go builds.
 
+## [1.10.0] - 2026-12-02
+
+### Added
+- **Non-Destructive Query Inversion (`⇄ Invert`)**: Added a root-level **Invert** toggle that compiles the exact logical complement via De Morgan's laws and true-complement null handling (`{ eq: null }` included for nullable fields such as Country, State, City, Camera, Make, Lens, and Rating), complete with live status/warning banners, contradiction detection, `?invert=1` URL sync, Modification History tracking, and saved profile persistence (`invertQuery`).
+- **Dedicated Profile Rename (`PATCH /api/profiles/{id}`)**: Added a standalone **✏️ Rename** action and dialog for saved profiles backed by `PATCH /api/profiles/{id}`, supporting arbitrary imported profile IDs while keeping unsaved draft filter edits intact.
+
 ## [1.9.0] - 2026-11-25
 
 ### Added

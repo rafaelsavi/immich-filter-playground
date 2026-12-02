@@ -124,6 +124,7 @@
 						</div>
 					</div>
 
+					<div id="rt-invert-banner" class="rt-invert-banner" role="status" hidden></div>
 					<div id="rule-tree-mount" class="rule-tree-container"></div>
 					<details id="profile-history-details" class="profile-history-panel profile-history-details">
 						<summary class="profile-history-header">
@@ -235,6 +236,7 @@
 							<div class="results-heading">
 								<h2>🖼️ Live Assets</h2>
 								<span id="results-count-badge" class="count-badge">Loading...</span>
+								<span id="results-inverted-badge" class="inverted-badge" hidden>⊘ INVERTED</span>
 							</div>
 
 							<div class="results-mode-selector" role="radiogroup" aria-label="Asset View Mode">
@@ -359,7 +361,7 @@
 				<div class="profile-options-summary">
 					<div class="profile-summary-header">Settings to save with this profile:</div>
 					<ul class="profile-summary-list">
-						<li>🌲 Current Rule Tree & Filter JSON criteria</li>
+						<li id="profile-summary-filter">🌲 Current Rule Tree & Filter JSON criteria</li>
 						<li id="profile-summary-mode">⚡ Search Mode</li>
 						<li id="profile-summary-user">👤 Target Account</li>
 						<li id="profile-summary-toggles">🎬 Media & Visibility Settings</li>

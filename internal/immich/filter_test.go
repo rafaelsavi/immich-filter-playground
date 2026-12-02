@@ -164,3 +164,124 @@ func TestParseUserFiltersUnwrapsRequestBody(t *testing.T) {
 		t.Errorf("expected unwrapped filter with Country=Switzerland, got %+v", f)
 	}
 }
+
+func TestInvertedFilterPatternsRoundTrip(t *testing.T) {
+	// 1. Nullable complement OR branches: country notIn Japan OR country eq null
+	rawCountry := `{"or":[{"country":{"notIn":["Japan"]}},{"country":{"eq":null}}]}`
+	filters, err := ParseUserFilters(rawCountry, nil)
+	if err != nil {
+		t.Fatalf("ParseUserFilters country: %v", err)
+	}
+	f, _ := filters.ForUser("")
+	eff := ApplyDefaultConstraints(f, true, false)
+	out, err := json.Marshal(eff)
+	if err != nil {
+		t.Fatalf("marshal country: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal country: %v", err)
+	}
+	orList, ok := parsed["or"].([]any)
+	if !ok || len(orList) != 2 {
+		t.Fatalf("expected 2 OR branches for country complement, got %v", parsed["or"])
+	}
+	b0 := orList[0].(map[string]any)
+	b1 := orList[1].(map[string]any)
+	if c0 := b0["country"].(map[string]any); len(c0["notIn"].([]any)) != 1 || c0["notIn"].([]any)[0] != "Japan" {
+		t.Errorf("unexpected branch 0 country: %v", c0)
+	}
+	if c1 := b1["country"].(map[string]any); c1["eq"] != nil {
+		t.Errorf("expected branch 1 country eq=null, got %v", c1)
+	}
+
+	// 2. Nullable rating complement + boolean negation
+	rawRating := `{"isFavorite":{"eq":false},"or":[{"rating":{"lt":4}},{"rating":{"eq":null}}]}`
+	filters, err = ParseUserFilters(rawRating, nil)
+	if err != nil {
+		t.Fatalf("ParseUserFilters rating: %v", err)
+	}
+	f, _ = filters.ForUser("")
+	out, err = json.Marshal(f)
+	if err != nil {
+		t.Fatalf("marshal rating: %v", err)
+	}
+	var parsedRating map[string]any
+	if err := json.Unmarshal(out, &parsedRating); err != nil {
+		t.Fatalf("unmarshal rating: %v", err)
+	}
+	if fav := parsedRating["isFavorite"].(map[string]any); fav["eq"] != false {
+		t.Errorf("expected isFavorite.eq=false, got %v", fav)
+	}
+	ratingOr := parsedRating["or"].([]any)
+	if len(ratingOr) != 2 {
+		t.Fatalf("expected 2 OR branches for rating complement, got %v", ratingOr)
+	}
+	if r0 := ratingOr[0].(map[string]any)["rating"].(map[string]any); r0["lt"] != float64(4) {
+		t.Errorf("expected rating.lt=4, got %v", r0)
+	}
+	if r1 := ratingOr[1].(map[string]any)["rating"].(map[string]any); r1["eq"] != nil {
+		t.Errorf("expected rating.eq=null, got %v", r1)
+	} else if _, exists := r1["eq"]; !exists {
+		t.Errorf("expected rating.eq key to exist")
+	}
+
+	// 3. Date gap / outside-between complement
+	rawDates := `{"or":[{"takenAt":{"lt":"2025-01-01"}},{"takenAt":{"gt":"2025-03-31","lt":"2025-06-01"}},{"takenAt":{"gt":"2025-08-31"}}]}`
+	filters, err = ParseUserFilters(rawDates, nil)
+	if err != nil {
+		t.Fatalf("ParseUserFilters dates: %v", err)
+	}
+	f, _ = filters.ForUser("")
+	if f.Or == nil || len(*f.Or) != 3 {
+		t.Fatalf("expected 3 date complement branches, got %+v", f.Or)
+	}
+	wantStart := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	wantEnd := time.Date(2025, 3, 31, 23, 59, 59, int(999*time.Millisecond), time.UTC)
+	if !(*f.Or)[0].TakenAt.Lt.Equal(wantStart) {
+		t.Errorf("expected branch 0 lt=2025-01-01T00:00:00Z, got %v", (*f.Or)[0].TakenAt.Lt)
+	}
+	if !(*f.Or)[1].TakenAt.Gt.Equal(wantEnd) {
+		t.Errorf("expected branch 1 gt=2025-03-31T23:59:59.999Z, got %v", (*f.Or)[1].TakenAt.Gt)
+	}
+
+	// 4. Negated media type & visibility preserved by ApplyDefaultConstraints
+	rawMediaVis := `{"type":{"notIn":["VIDEO"]},"visibility":{"notIn":["archive"]}}`
+	filters, err = ParseUserFilters(rawMediaVis, nil)
+	if err != nil {
+		t.Fatalf("ParseUserFilters media/vis: %v", err)
+	}
+	f, _ = filters.ForUser("")
+	eff = ApplyDefaultConstraints(f, true, false)
+	if len(eff.Type.In) != 0 || len(eff.Type.NotIn) != 1 || eff.Type.NotIn[0] != VideoType {
+		t.Errorf("expected type.notIn=[VIDEO] without injected defaults, got %+v", eff.Type)
+	}
+	if len(eff.Visibility.In) != 0 || len(eff.Visibility.NotIn) != 1 || eff.Visibility.NotIn[0] != Archive {
+		t.Errorf("expected visibility.notIn=[archive] without injected defaults, got %+v", eff.Visibility)
+	}
+
+	// 5. Multi-person all negation, fileSizeInBytes lt, and description notLike
+	rawMisc := `{"fileSizeInBytes":{"lt":10485760},"description":{"notLike":"IMG\\_%"},"or":[{"personIds":{"none":["p1"]}},{"personIds":{"none":["p2"]}}]}`
+	filters, err = ParseUserFilters(rawMisc, nil)
+	if err != nil {
+		t.Fatalf("ParseUserFilters misc: %v", err)
+	}
+	f, _ = filters.ForUser("")
+	out, err = json.Marshal(f)
+	if err != nil {
+		t.Fatalf("marshal misc: %v", err)
+	}
+	var parsedMisc map[string]any
+	if err := json.Unmarshal(out, &parsedMisc); err != nil {
+		t.Fatalf("unmarshal misc: %v", err)
+	}
+	if fsMap := parsedMisc["fileSizeInBytes"].(map[string]any); fsMap["lt"] != float64(10485760) {
+		t.Errorf("expected fileSizeInBytes.lt=10485760, got %v", fsMap)
+	}
+	if descMap := parsedMisc["description"].(map[string]any); descMap["notLike"] != "IMG\\_%" {
+		t.Errorf("expected description.notLike='IMG\\_%%', got %v", descMap)
+	}
+	if pOr := parsedMisc["or"].([]any); len(pOr) != 2 {
+		t.Errorf("expected 2 personIds.none branches, got %v", pOr)
+	}
+}

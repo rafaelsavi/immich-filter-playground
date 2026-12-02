@@ -528,3 +528,58 @@ func TestRenameProfileEndpoint(t *testing.T) {
 		t.Fatalf("expected corrupt profiles.json to remain untouched, got %q (err=%v)", string(after), err)
 	}
 }
+
+func TestProfileInvertQueryPersistence(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.ProfilesFile = filepath.Join(t.TempDir(), "profiles.json")
+	srv := New(cfg, "1.9.0")
+
+	saveBody := `{"id":"prof_inv_1","name":"Inverted Travel","searchMode":"random","invertQuery":true,"filterJson":"{\"or\":[{\"country\":{\"notIn\":[\"Japan\"]}},{\"country\":{\"eq\":null}}]}","ruleTree":{"id":"root","type":"group","combiner":"AND","children":[]}}`
+	recSave := httptest.NewRecorder()
+	srv.ServeHTTP(recSave, httptest.NewRequest(http.MethodPost, "/api/profiles", bytes.NewBufferString(saveBody)))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("expected 200 saving profile, got %d (%s)", recSave.Code, recSave.Body.String())
+	}
+
+	var saveResp struct {
+		Profile SearchProfile `json:"profile"`
+	}
+	if err := json.Unmarshal(recSave.Body.Bytes(), &saveResp); err != nil {
+		t.Fatalf("unmarshal save response: %v", err)
+	}
+	if !saveResp.Profile.InvertQuery {
+		t.Fatalf("expected InvertQuery=true on saved profile, got %+v", saveResp.Profile)
+	}
+
+	// Verify GET /api/profiles returns invertQuery: true
+	recGet := httptest.NewRecorder()
+	srv.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/profiles", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("expected 200 from GET /api/profiles, got %d", recGet.Code)
+	}
+	var listResp struct {
+		Profiles []SearchProfile `json:"profiles"`
+	}
+	if err := json.Unmarshal(recGet.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal list response: %v", err)
+	}
+	if len(listResp.Profiles) != 1 || !listResp.Profiles[0].InvertQuery {
+		t.Fatalf("expected persisted InvertQuery=true, got %+v", listResp.Profiles)
+	}
+
+	// Verify PATCH /api/profiles/{id} preserves InvertQuery
+	recRename := httptest.NewRecorder()
+	srv.ServeHTTP(recRename, httptest.NewRequest(http.MethodPatch, "/api/profiles/prof_inv_1", bytes.NewBufferString(`{"name":"Not Japan"}`)))
+	if recRename.Code != http.StatusOK {
+		t.Fatalf("expected 200 renaming profile, got %d (%s)", recRename.Code, recRename.Body.String())
+	}
+	var renameResp struct {
+		Profile SearchProfile `json:"profile"`
+	}
+	if err := json.Unmarshal(recRename.Body.Bytes(), &renameResp); err != nil {
+		t.Fatalf("unmarshal rename response: %v", err)
+	}
+	if renameResp.Profile.Name != "Not Japan" || !renameResp.Profile.InvertQuery {
+		t.Fatalf("expected rename to preserve InvertQuery=true, got %+v", renameResp.Profile)
+	}
+}

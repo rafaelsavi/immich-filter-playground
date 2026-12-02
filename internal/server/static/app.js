@@ -15,6 +15,9 @@ const state = {
 	sampleSize: 24,
 	includeVideos: true,
 	includeArchived: false,
+	invertQuery: false,
+	lastCompileContradiction: false,
+	lastCompileWarnings: [],
 	activeCodeTab: 'filter',
 	profiles: [],
 	activeProfileId: '',
@@ -727,12 +730,19 @@ function renderSelectCheckboxHTML(nodeId, label) {
 
 function renderGroupHTML(group, isRoot) {
 	const isAnd = (group.combiner || 'AND').toUpperCase() === 'AND';
+	const isInverted = isRoot && !!state.invertQuery;
 	const hasChildren = group.children && group.children.length > 0;
 	const delBtn = !isRoot
 		? `<button type="button" class="rt-btn-ungroup" onclick="rtUngroup('${group.id}')" title="Ungroup (move conditions to parent)">⇱</button>
 		   <button type="button" class="rt-btn-del" onclick="rtDeleteNode('${group.id}')" title="Delete subgroup">✕</button>`
 		: '';
 	const selectBox = !isRoot ? renderSelectCheckboxHTML(group.id, 'Select subgroup') : '';
+	const invertBtn = isRoot
+		? `<button type="button" id="btn-invert-query" class="rt-invert-btn${isInverted ? ' active' : ''}" aria-pressed="${isInverted ? 'true' : 'false'}" onclick="rtToggleInvertQuery()" title="Invert the entire query to show assets that do NOT match these rules"><span aria-hidden="true">⇄</span> Invert</button>`
+		: '';
+	const groupHint = isInverted
+		? 'of the following match (inverted — excluding matches):'
+		: 'of the following match:';
 
 	const header = `
 		<div class="rt-group-header">
@@ -742,7 +752,8 @@ function renderGroupHTML(group, isRoot) {
 					<button type="button" class="rt-combiner-btn and ${isAnd ? 'active and' : ''}" onclick="rtSetCombiner('${group.id}', 'AND')">ALL (AND)</button>
 					<button type="button" class="rt-combiner-btn or ${!isAnd ? 'active or' : ''}" onclick="rtSetCombiner('${group.id}', 'OR')">ANY (OR)</button>
 				</div>
-				<span class="rt-group-hint">of the following match:</span>
+				${invertBtn}
+				<span class="rt-group-hint">${groupHint}</span>
 			</div>
 			<div class="rt-group-actions">
 				<button type="button" class="btn btn-xs btn-secondary" onclick="rtAddRule('${group.id}')">+ Condition</button>
@@ -767,12 +778,23 @@ function renderGroupHTML(group, isRoot) {
 	childrenHTML += '</div>';
 
 	return `
-		<div class="rt-group ${isRoot ? 'rt-root' : 'rt-subgroup'}${!isRoot && selectedRuleNodeIds.has(group.id) ? ' rt-selected' : ''}" id="${group.id}" data-combiner="${isAnd ? 'AND' : 'OR'}">
+		<div class="rt-group ${isRoot ? 'rt-root' : 'rt-subgroup'}${isInverted ? ' rt-inverted' : ''}${!isRoot && selectedRuleNodeIds.has(group.id) ? ' rt-selected' : ''}" id="${group.id}" data-combiner="${isAnd ? 'AND' : 'OR'}">
 			${header}
 			${childrenHTML}
 		</div>
 	`;
 }
+
+window.rtToggleInvertQuery = function() {
+	const hadFocus = typeof document !== 'undefined' && document.activeElement && document.activeElement.id === 'btn-invert-query';
+	state.invertQuery = !state.invertQuery;
+	renderRuleTree();
+	syncFromRuleTree();
+	if (hadFocus && typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+		const btn = document.getElementById('btn-invert-query');
+		if (btn && typeof btn.focus === 'function') btn.focus();
+	}
+};
 
 window.rtSetRawValue = function(ruleId, text, inputEl) {
 	const rule = findNode(state.ruleTree, ruleId);
@@ -1311,6 +1333,669 @@ function compileGroupToAST(group) {
 	return compileAndGroup(group);
 }
 
+const MAX_INVERTED_BRANCHES = 256;
+const NULLABLE_FILTER_KEYS = new Set(['country', 'state', 'city', 'model', 'make', 'lensModel', 'rating']);
+const NOT_IN_CAPABLE_KEYS = new Set([
+	'country', 'state', 'city', 'model', 'make', 'lensModel',
+	'rating', 'fileSizeInBytes', 'type', 'visibility',
+	'checksum', 'encodedVideoPath', 'description', 'originalFileName', 'originalPath'
+]);
+const DATE_FILTER_KEYS = new Set(['takenAt', 'createdAt', 'updatedAt']);
+const NUMBER_FILTER_KEYS = new Set(['rating', 'fileSizeInBytes']);
+const PATTERN_OPS = ['like', 'notLike', 'startsWith', 'endsWith', 'matches'];
+
+function escapeSqlLike(str) {
+	return String(str).replace(/([%_\\])/g, '\\$1');
+}
+
+function canonicalJson(val) {
+	if (val === null || typeof val !== 'object') return JSON.stringify(val);
+	if (Array.isArray(val)) return '[' + val.map(canonicalJson).join(',') + ']';
+	const keys = Object.keys(val).sort();
+	return '{' + keys.map(k => JSON.stringify(k) + ':' + canonicalJson(val[k])).join(',') + '}';
+}
+
+function pushUniqueWarning(warnings, msg) {
+	if (warnings && msg && !warnings.includes(msg)) {
+		warnings.push(msg);
+	}
+}
+
+function parseComparableBound(key, op, rawVal) {
+	if (NUMBER_FILTER_KEYS.has(key)) {
+		const num = Number(rawVal);
+		return Number.isFinite(num) ? { num, op, raw: num, isDateOnly: false } : null;
+	}
+	if (DATE_FILTER_KEYS.has(key)) {
+		const s = String(rawVal || '').trim();
+		if (!s) return null;
+		const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(s);
+		const num = isDateOnly
+			? Date.parse(s + ((op === 'lte' || op === 'gt') ? 'T23:59:59.999Z' : 'T00:00:00.000Z'))
+			: Date.parse(s);
+		return Number.isFinite(num) ? { num, op, raw: rawVal, isDateOnly } : null;
+	}
+	return null;
+}
+
+function deduplicateBranches(branches) {
+	const seen = new Set();
+	const out = [];
+	for (const b of branches) {
+		if (!b || Object.keys(b).length === 0) continue;
+		const sig = canonicalJson(b);
+		if (!seen.has(sig)) {
+			seen.add(sig);
+			out.push(b);
+		}
+	}
+	return out;
+}
+
+function negateIdsFilterOp(apiKey, op, ids) {
+	if (!Array.isArray(ids) || ids.length === 0) return [];
+	if (op === 'any') return [{ [apiKey]: { none: [...ids] } }];
+	if (op === 'none') return [{ [apiKey]: { any: [...ids] } }];
+	if (op === 'all') {
+		return ids.length === 1
+			? [{ [apiKey]: { none: [ids[0]] } }]
+			: ids.map(id => ({ [apiKey]: { none: [id] } }));
+	}
+	return [];
+}
+
+function negateRawRuleToBranches(key, rawVal, warnings) {
+	if (rawVal === undefined) return null;
+	const isNullable = NULLABLE_FILTER_KEYS.has(key);
+	const withNullable = branch => (isNullable ? [branch, { [key]: { eq: null } }] : [branch]);
+
+	if (rawVal === null) return [{ [key]: { ne: null } }];
+	if (typeof rawVal === 'boolean') return [{ [key]: { eq: !rawVal } }];
+	if (typeof rawVal === 'string') {
+		if (ANY_LIST_KEYS.includes(key)) return [{ [key]: { none: [rawVal] } }];
+		if (DATE_FILTER_KEYS.has(key)) return [{ [key]: { lt: rawVal } }];
+		if (['description', 'originalFileName', 'originalPath'].includes(key)) return [{ [key]: { notLike: rawVal } }];
+		if (key === 'type' || key === 'visibility') return [{ [key]: { notIn: [rawVal] } }];
+		return withNullable({ [key]: isNullable ? { notIn: [rawVal] } : { ne: rawVal } });
+	}
+	if (typeof rawVal === 'number') {
+		return withNullable({ [key]: { ne: rawVal } });
+	}
+	if (Array.isArray(rawVal)) {
+		if (rawVal.length === 0) return null;
+		if (ANY_LIST_KEYS.includes(key)) return [{ [key]: { none: [...rawVal] } }];
+		return withNullable({ [key]: { notIn: [...rawVal] } });
+	}
+	if (typeof rawVal !== 'object') {
+		pushUniqueWarning(warnings, `Cannot invert raw filter "${key}" — this condition was skipped.`);
+		return null;
+	}
+
+	const entries = Object.entries(rawVal);
+	if (entries.length === 0) return null;
+
+	const branches = [];
+	for (const [op, val] of entries) {
+		if (op === 'eq') {
+			if (val === null) {
+				branches.push({ [key]: { ne: null } });
+			} else if (typeof val === 'boolean') {
+				branches.push({ [key]: { eq: !val } });
+			} else if (isNullable && typeof val === 'string') {
+				branches.push(...withNullable({ [key]: { notIn: [val] } }));
+			} else {
+				branches.push(...withNullable({ [key]: { ne: val } }));
+			}
+		} else if (op === 'ne') {
+			if (val === null) {
+				branches.push({ [key]: { eq: null } });
+			} else {
+				branches.push(...withNullable({ [key]: { eq: val } }));
+			}
+		} else if (op === 'in') {
+			const arr = Array.isArray(val) ? val : [val];
+			if (arr.length > 0) branches.push(...withNullable({ [key]: { notIn: [...arr] } }));
+		} else if (op === 'notIn') {
+			const arr = Array.isArray(val) ? val : [val];
+			if (arr.length > 0) branches.push(...withNullable({ [key]: { in: [...arr] } }));
+		} else if (op === 'gt') {
+			branches.push(...withNullable({ [key]: { lte: val } }));
+		} else if (op === 'gte') {
+			branches.push(...withNullable({ [key]: { lt: val } }));
+		} else if (op === 'lt') {
+			branches.push(...withNullable({ [key]: { gte: val } }));
+		} else if (op === 'lte') {
+			branches.push(...withNullable({ [key]: { gt: val } }));
+		} else if (op === 'like') {
+			branches.push({ [key]: { notLike: val } });
+		} else if (op === 'notLike') {
+			branches.push({ [key]: { like: val } });
+		} else if (op === 'startsWith') {
+			branches.push({ [key]: { notLike: escapeSqlLike(val) + '%' } });
+		} else if (op === 'endsWith') {
+			branches.push({ [key]: { notLike: '%' + escapeSqlLike(val) } });
+		} else if (op === 'any' || op === 'none' || op === 'all') {
+			const arr = Array.isArray(val) ? val : [val];
+			branches.push(...negateIdsFilterOp(key, op, arr));
+		} else {
+			pushUniqueWarning(warnings, `Cannot invert operator "${key}.${op}" because Immich Search API v2 has no negative counterpart — this condition was skipped.`);
+		}
+	}
+
+	const deduped = deduplicateBranches(branches);
+	return deduped.length > 0 ? deduped : null;
+}
+
+function negateRuleToBranches(rule, warnings) {
+	if (!rule || rule.type !== 'rule') return null;
+
+	if (rule.field === 'raw') {
+		if (!rule.rawKey) return null;
+		return negateRawRuleToBranches(rule.rawKey, rule.rawValue, warnings);
+	}
+
+	if (rule.field === 'ocr') {
+		const text = String(rule.value || '').trim();
+		if (text) {
+			pushUniqueWarning(warnings, `OCR Text ("${text}") cannot be inverted because Immich Search API v2 has no negative OCR operator — this condition was skipped.`);
+		}
+		return null;
+	}
+
+	// Inactive rules contribute nothing to either the normal or inverted query.
+	if (!compileRuleToBranch(rule)) return null;
+
+	const { field, operator, value } = rule;
+
+	switch (field) {
+		case 'people':
+		case 'albums':
+		case 'tags': {
+			const apiKey = field === 'people' ? 'personIds' : (field === 'albums' ? 'albumIds' : 'tagIds');
+			const ids = Array.isArray(value) ? value : [value];
+			const op = operator || (field === 'people' ? 'all' : 'any');
+			const out = negateIdsFilterOp(apiKey, op, ids);
+			return out.length > 0 ? out : null;
+		}
+		case 'country':
+		case 'state':
+		case 'city':
+		case 'camera':
+		case 'make':
+		case 'lens': {
+			const apiKey = field === 'camera' ? 'model' : (field === 'lens' ? 'lensModel' : field);
+			if (operator === 'isNull') return [{ [apiKey]: { ne: null } }];
+			if (operator === 'isNotNull') return [{ [apiKey]: { eq: null } }];
+			const vals = Array.isArray(value) ? value : [value];
+			if (operator === 'notIn') {
+				return [{ [apiKey]: { in: [...vals] } }, { [apiKey]: { eq: null } }];
+			}
+			const targets = operator === 'eq' ? [vals[0]] : [...vals];
+			return [{ [apiKey]: { notIn: targets } }, { [apiKey]: { eq: null } }];
+		}
+		case 'favorite':
+		case 'has_people':
+		case 'has_albums':
+		case 'has_tags': {
+			const apiKeyMap = {
+				favorite: 'isFavorite',
+				has_people: 'hasPeople',
+				has_albums: 'hasAlbums',
+				has_tags: 'hasTags'
+			};
+			const isTrue = operator === 'true' || value === true;
+			return [{ [apiKeyMap[field]]: { eq: !isTrue } }];
+		}
+		case 'media_type':
+			if (operator === 'MOTION' || value === 'MOTION') {
+				return [{ isMotion: { eq: false } }];
+			}
+			return [{ type: { notIn: [operator || value || 'IMAGE'] } }];
+		case 'visibility':
+			return [{ visibility: { notIn: [operator || value || 'timeline'] } }];
+		case 'rating': {
+			if (operator === 'isNull') return [{ rating: { ne: null } }];
+			if (operator === 'isNotNull') return [{ rating: { eq: null } }];
+			const parsed = parseInt(value, 10);
+			const n = Number.isFinite(parsed) ? parsed : 3;
+			if (operator === 'lte') return [{ rating: { gt: n } }, { rating: { eq: null } }];
+			if (operator === 'eq') return [{ rating: { ne: n } }, { rating: { eq: null } }];
+			return [{ rating: { lt: n } }, { rating: { eq: null } }];
+		}
+		case 'date':
+		case 'created_date': {
+			const apiKey = field === 'created_date' ? 'createdAt' : 'takenAt';
+			const hasAfter = (operator === 'after' || operator === 'between' || !operator) && !!rule.dateAfter;
+			const hasBefore = (operator === 'before' || operator === 'between') && !!rule.dateBefore;
+			const out = [];
+			if (hasAfter) out.push({ [apiKey]: { lt: rule.dateAfter } });
+			if (hasBefore) out.push({ [apiKey]: { gt: rule.dateBefore } });
+			return out.length > 0 ? out : null;
+		}
+		case 'description':
+		case 'filename':
+		case 'original_path': {
+			const apiKey = field === 'filename' ? 'originalFileName' : (field === 'original_path' ? 'originalPath' : 'description');
+			const v = String(value).trim();
+			if (operator === 'notLike') return [{ [apiKey]: { like: v } }];
+			if (operator === 'eq') return [{ [apiKey]: { ne: v } }];
+			if (operator === 'startsWith') return [{ [apiKey]: { notLike: escapeSqlLike(v) + '%' } }];
+			if (operator === 'endsWith') return [{ [apiKey]: { notLike: '%' + escapeSqlLike(v) } }];
+			return [{ [apiKey]: { notLike: v } }];
+		}
+		case 'file_size': {
+			const factors = { B: 1, KB: 1024, MB: 1048576, GB: 1073741824 };
+			const factor = factors[rule.sizeUnit || 'MB'] || 1048576;
+			const bytes = Math.round(Number(value) * factor);
+			if (operator === 'lte') return [{ fileSizeInBytes: { gt: bytes } }];
+			if (operator === 'eq') return [{ fileSizeInBytes: { ne: bytes } }];
+			return [{ fileSizeInBytes: { lt: bytes } }];
+		}
+		default:
+			return null;
+	}
+}
+
+function pickTighterLowerBound(a, b) {
+	if (!a) return b;
+	if (!b) return a;
+	if (a.num !== b.num) return a.num > b.num ? a : b;
+	return a.op === 'gt' ? a : b;
+}
+
+function pickTighterUpperBound(a, b) {
+	if (!a) return b;
+	if (!b) return a;
+	if (a.num !== b.num) return a.num < b.num ? a : b;
+	return a.op === 'lt' ? a : b;
+}
+
+function boundsAllowValue(lower, upper, boundVal) {
+	if (!boundVal) return true;
+	if (lower && (boundVal.num < lower.num || (boundVal.num === lower.num && lower.op === 'gt'))) return false;
+	if (upper && (boundVal.num > upper.num || (boundVal.num === upper.num && upper.op === 'lt'))) return false;
+	return true;
+}
+
+// Merges two constraints for the same field under AND. Returns null if they contradict.
+function mergeInvertedFieldConstraint(key, a, b, warnings) {
+	if (!a || typeof a !== 'object' || Array.isArray(a)) return JSON.parse(JSON.stringify(b));
+	if (!b || typeof b !== 'object' || Array.isArray(b)) return JSON.parse(JSON.stringify(a));
+
+	const aEqNull = Object.prototype.hasOwnProperty.call(a, 'eq') && a.eq === null;
+	const bEqNull = Object.prototype.hasOwnProperty.call(b, 'eq') && b.eq === null;
+	const aNeNull = Object.prototype.hasOwnProperty.call(a, 'ne') && a.ne === null;
+	const bNeNull = Object.prototype.hasOwnProperty.call(b, 'ne') && b.ne === null;
+	const hasNonNullKey = obj => Object.keys(obj).some(k => !((k === 'eq' || k === 'ne') && obj[k] === null));
+	const aHasOther = hasNonNullKey(a);
+	const bHasOther = hasNonNullKey(b);
+
+	if (aEqNull && (bNeNull || bHasOther)) return null;
+	if (bEqNull && (aNeNull || aHasOther)) return null;
+	if (aEqNull && bEqNull) return { eq: null };
+	if (aNeNull && !aHasOther && bHasOther) return JSON.parse(JSON.stringify(b));
+	if (bNeNull && !bHasOther && aHasOther) return JSON.parse(JSON.stringify(a));
+	if (aNeNull && bNeNull && !aHasOther && !bHasOther) return { ne: null };
+
+	// IDsFilter (personIds, albumIds, tagIds)
+	if (ANY_LIST_KEYS.includes(key)) {
+		const all = Array.from(new Set([...(a.all || []), ...(b.all || [])]));
+		const none = Array.from(new Set([...(a.none || []), ...(b.none || [])]));
+		const noneSet = new Set(none);
+		if (all.some(id => noneSet.has(id))) return null;
+
+		const rawAny = Array.isArray(a.any) ? a.any : (Array.isArray(b.any) ? b.any : null);
+		const out = {};
+		if (all.length > 0) out.all = all;
+		if (none.length > 0) out.none = none;
+		if (rawAny) {
+			const filteredAny = rawAny.filter(id => !noneSet.has(id));
+			if (filteredAny.length === 0) return null;
+			const anySet = new Set(filteredAny);
+			if (!all.some(id => anySet.has(id))) {
+				out.any = filteredAny;
+			}
+		}
+		return out;
+	}
+
+	// BoolFilter
+	if (typeof a.eq === 'boolean' || typeof b.eq === 'boolean') {
+		if (typeof a.eq === 'boolean' && typeof b.eq === 'boolean' && a.eq !== b.eq) return null;
+		return { eq: typeof a.eq === 'boolean' ? a.eq : b.eq };
+	}
+
+	// Equality / set / range / pattern constraints
+	let eqVal;
+	const aHasEq = Object.prototype.hasOwnProperty.call(a, 'eq') && a.eq !== null && a.eq !== undefined;
+	const bHasEq = Object.prototype.hasOwnProperty.call(b, 'eq') && b.eq !== null && b.eq !== undefined;
+	if (aHasEq && bHasEq) {
+		if (a.eq !== b.eq) return null;
+		eqVal = a.eq;
+	} else if (aHasEq) {
+		eqVal = a.eq;
+	} else if (bHasEq) {
+		eqVal = b.eq;
+	}
+
+	let inArr = null;
+	if (Array.isArray(a.in) && Array.isArray(b.in)) {
+		const bSet = new Set(b.in);
+		inArr = a.in.filter(v => bSet.has(v));
+		if (inArr.length === 0) return null;
+	} else if (Array.isArray(a.in)) {
+		inArr = [...a.in];
+	} else if (Array.isArray(b.in)) {
+		inArr = [...b.in];
+	}
+
+	const neList = [];
+	if (Object.prototype.hasOwnProperty.call(a, 'ne') && a.ne !== null && a.ne !== undefined) neList.push(a.ne);
+	if (Object.prototype.hasOwnProperty.call(b, 'ne') && b.ne !== null && b.ne !== undefined && !neList.includes(b.ne)) {
+		neList.push(b.ne);
+	}
+	const notInArr = Array.from(new Set([...(a.notIn || []), ...(b.notIn || [])]));
+
+	let lower = null;
+	let upper = null;
+	if (DATE_FILTER_KEYS.has(key) || NUMBER_FILTER_KEYS.has(key)) {
+		for (const src of [a, b]) {
+			if (src.gt !== undefined && src.gt !== null) lower = pickTighterLowerBound(lower, parseComparableBound(key, 'gt', src.gt));
+			if (src.gte !== undefined && src.gte !== null) lower = pickTighterLowerBound(lower, parseComparableBound(key, 'gte', src.gte));
+			if (src.lt !== undefined && src.lt !== null) upper = pickTighterUpperBound(upper, parseComparableBound(key, 'lt', src.lt));
+			if (src.lte !== undefined && src.lte !== null) upper = pickTighterUpperBound(upper, parseComparableBound(key, 'lte', src.lte));
+		}
+		if (lower && upper) {
+			if (lower.num > upper.num) return null;
+			if (lower.num === upper.num && (lower.op === 'gt' || upper.op === 'lt')) return null;
+			if (lower.isDateOnly && upper.isDateOnly && lower.op === 'gt' && upper.op === 'lt' && upper.num - lower.num <= 1) {
+				return null;
+			}
+		}
+	}
+
+	const excludedSet = new Set([...notInArr, ...neList]);
+
+	if (inArr !== null) {
+		inArr = inArr.filter(v => !excludedSet.has(v));
+		if (NUMBER_FILTER_KEYS.has(key) && (lower || upper)) {
+			inArr = inArr.filter(v => boundsAllowValue(lower, upper, parseComparableBound(key, 'eq', v)));
+		}
+		if (inArr.length === 0) return null;
+	}
+
+	if (eqVal !== undefined) {
+		if (excludedSet.has(eqVal)) return null;
+		if (inArr !== null && !inArr.includes(eqVal)) return null;
+		if ((DATE_FILTER_KEYS.has(key) || NUMBER_FILTER_KEYS.has(key)) && (lower || upper)) {
+			const eqBound = parseComparableBound(key, 'eq', eqVal);
+			if (!boundsAllowValue(lower, upper, eqBound)) return null;
+		}
+	}
+
+	const out = {};
+	if (eqVal !== undefined) {
+		out.eq = eqVal;
+	} else {
+		if (inArr !== null) {
+			out.in = inArr;
+		} else {
+			if (NOT_IN_CAPABLE_KEYS.has(key)) {
+				if (notInArr.length > 0 || neList.length > 1) {
+					const combined = Array.from(new Set([...notInArr, ...neList]));
+					if (combined.length > 0) out.notIn = combined;
+				} else if (neList.length === 1) {
+					out.ne = neList[0];
+				}
+			} else {
+				if (neList.length > 1) {
+					pushUniqueWarning(warnings, `Immich Search API v2 supports one "ne" value per field on ${key}; kept ${JSON.stringify(neList[0])} and skipped ${JSON.stringify(neList[1])}.`);
+				}
+				if (neList.length >= 1) out.ne = neList[0];
+				if (notInArr.length > 0) out.notIn = notInArr;
+			}
+		}
+
+		if (DATE_FILTER_KEYS.has(key) || NUMBER_FILTER_KEYS.has(key)) {
+			if (lower) out[lower.op] = lower.raw;
+			if (upper) out[upper.op] = upper.raw;
+		} else {
+			for (const op of ['gt', 'gte', 'lt', 'lte']) {
+				const val = a[op] !== undefined ? a[op] : b[op];
+				if (val !== undefined) out[op] = val;
+			}
+		}
+	}
+
+	for (const op of PATTERN_OPS) {
+		if (a[op] !== undefined && b[op] !== undefined) {
+			if (a[op] !== b[op]) {
+				pushUniqueWarning(warnings, `Immich Search API v2 supports one "${op}" pattern per field per branch; kept "${a[op]}" on ${key} and skipped "${b[op]}".`);
+			}
+			out[op] = a[op];
+		} else if (a[op] !== undefined) {
+			out[op] = a[op];
+		} else if (b[op] !== undefined) {
+			out[op] = b[op];
+		}
+	}
+
+	return Object.keys(out).length > 0 ? out : null;
+}
+
+function mergeTwoInvertedBranchesDirect(left, right, warnings) {
+	const merged = {};
+	for (const k of Object.keys(left)) {
+		merged[k] = JSON.parse(JSON.stringify(left[k]));
+	}
+	for (const [k, val] of Object.entries(right)) {
+		if (Object.prototype.hasOwnProperty.call(merged, k)) {
+			const combined = mergeInvertedFieldConstraint(k, merged[k], val, warnings);
+			if (combined === null) return null;
+			merged[k] = combined;
+		} else {
+			merged[k] = JSON.parse(JSON.stringify(val));
+		}
+	}
+	return merged;
+}
+
+function mergeTwoInvertedBranches(left, right, warnings) {
+	const key = ANY_LIST_KEYS.find(k => hasAnyList(left, k) && hasAnyList(right, k));
+	if (!key) {
+		const m = mergeTwoInvertedBranchesDirect(left, right, warnings);
+		return m ? [m] : [];
+	}
+
+	const leftSet = new Set(left[key].any);
+	const rightSet = new Set(right[key].any);
+	if (leftSet.size === rightSet.size && [...leftSet].every(v => rightSet.has(v))) {
+		return mergeTwoInvertedBranches(left, withoutAnyList(right, key), warnings);
+	}
+
+	const leftRest = withoutAnyList(left, key);
+	const rightRest = withoutAnyList(right, key);
+	const results = [];
+	for (const x of left[key].any) {
+		for (const y of right[key].any) {
+			const pair = { [key]: { all: Array.from(new Set([x, y])) } };
+			for (const base of mergeTwoInvertedBranches(leftRest, rightRest, warnings)) {
+				const merged = mergeTwoInvertedBranchesDirect(base, pair, warnings);
+				if (merged) results.push(merged);
+			}
+		}
+	}
+	return deduplicateBranches(results);
+}
+
+function crossInvertedBranchLists(listA, listB, warnings) {
+	if (listA.length === 0 || listB.length === 0) return [];
+	const out = [];
+	const seen = new Set();
+	for (const a of listA) {
+		for (const b of listB) {
+			for (const m of mergeTwoInvertedBranches(a, b, warnings)) {
+				const sig = canonicalJson(m);
+				if (!seen.has(sig)) {
+					seen.add(sig);
+					out.push(m);
+					if (out.length >= MAX_INVERTED_BRANCHES) {
+						pushUniqueWarning(warnings, `Inverted query exceeded ${MAX_INVERTED_BRANCHES} OR branches and was truncated.`);
+						return out;
+					}
+				}
+			}
+		}
+	}
+	return out;
+}
+
+function hasActiveConditions(node) {
+	if (!node) return false;
+	if (node.type === 'rule') {
+		if (node.field === 'raw') return !!node.rawKey;
+		if (node.field === 'ocr') return String(node.value || '').trim() !== '';
+		return !!compileRuleToBranch(node);
+	}
+	if (node.type === 'group') {
+		return (node.children || []).some(hasActiveConditions);
+	}
+	return false;
+}
+
+// Returns null if `node` has no invertible active conditions; returns [] if
+// inverting `node` produces a logical contradiction; otherwise returns DNF branches.
+function compileNodeNegated(node, warnings) {
+	if (!node) return null;
+	if (node.type === 'rule') {
+		return negateRuleToBranches(node, warnings);
+	}
+	if (node.type !== 'group') return null;
+
+	const childResults = [];
+	for (const child of node.children || []) {
+		const res = compileNodeNegated(child, warnings);
+		if (res !== null) childResults.push(res);
+	}
+	if (childResults.length === 0) return null;
+
+	const combiner = (node.combiner || 'AND').toUpperCase();
+	if (combiner === 'AND') {
+		// De Morgan: NOT(A AND B) = (NOT A) OR (NOT B)
+		const combined = [];
+		for (const list of childResults) {
+			combined.push(...list);
+		}
+		const deduped = deduplicateBranches(combined);
+		if (deduped.length > MAX_INVERTED_BRANCHES) {
+			pushUniqueWarning(warnings, `Inverted query exceeded ${MAX_INVERTED_BRANCHES} OR branches and was truncated.`);
+			return deduped.slice(0, MAX_INVERTED_BRANCHES);
+		}
+		return deduped;
+	}
+
+	// De Morgan: NOT(A OR B) = (NOT A) AND (NOT B)
+	let acc = childResults[0];
+	for (let i = 1; i < childResults.length; i++) {
+		if (acc.length === 0) return [];
+		acc = crossInvertedBranchLists(acc, childResults[i], warnings);
+	}
+	return acc;
+}
+
+function isBranchSubsumedBy(narrower, broader) {
+	const broaderKeys = Object.keys(broader);
+	const narrowerKeys = Object.keys(narrower);
+	if (broaderKeys.length >= narrowerKeys.length) return false;
+	return broaderKeys.every(k =>
+		Object.prototype.hasOwnProperty.call(narrower, k) &&
+		canonicalJson(narrower[k]) === canonicalJson(broader[k])
+	);
+}
+
+function finalizeInvertedBranches(branches) {
+	let cleaned = deduplicateBranches(branches);
+	// Absorption: A OR (A AND B) == A
+	cleaned = cleaned.filter((b, idx) =>
+		!cleaned.some((other, otherIdx) => otherIdx !== idx && isBranchSubsumedBy(b, other))
+	);
+
+	if (cleaned.length === 0) {
+		return { ast: {}, isContradiction: true };
+	}
+	if (cleaned.length === 1) {
+		return { ast: cleaned[0], isContradiction: false };
+	}
+
+	// Factor out top-level keys identical across every branch when each branch retains at least one remaining key.
+	const firstKeys = Object.keys(cleaned[0]);
+	const commonKeys = firstKeys.filter(k => {
+		const sig = canonicalJson(cleaned[0][k]);
+		return cleaned.every(b => Object.prototype.hasOwnProperty.call(b, k) && canonicalJson(b[k]) === sig);
+	});
+	const canFactor = commonKeys.length > 0 && cleaned.every(b => Object.keys(b).length > commonKeys.length);
+	if (!canFactor) {
+		return { ast: { or: cleaned }, isContradiction: false };
+	}
+
+	const ast = {};
+	for (const k of commonKeys) {
+		ast[k] = JSON.parse(JSON.stringify(cleaned[0][k]));
+	}
+	ast.or = cleaned.map(b => {
+		const copy = {};
+		for (const k of Object.keys(b)) {
+			if (!commonKeys.includes(k)) copy[k] = b[k];
+		}
+		return copy;
+	});
+	return { ast, isContradiction: false };
+}
+
+function compileRuleTree(group, { invert = false } = {}) {
+	const baseAst = compileGroupToAST(group);
+	if (!invert) {
+		return {
+			ast: baseAst,
+			baseAst,
+			warnings: [],
+			isEmpty: Object.keys(baseAst).length === 0,
+			isContradiction: false
+		};
+	}
+
+	if (!hasActiveConditions(group)) {
+		return {
+			ast: {},
+			baseAst,
+			warnings: [],
+			isEmpty: true,
+			isContradiction: false
+		};
+	}
+
+	const warnings = [];
+	const branches = compileNodeNegated(group, warnings);
+	if (branches === null) {
+		return {
+			ast: {},
+			baseAst,
+			warnings,
+			isEmpty: true,
+			isContradiction: false
+		};
+	}
+
+	const finalized = finalizeInvertedBranches(branches);
+	return {
+		ast: finalized.ast,
+		baseAst,
+		warnings,
+		isEmpty: false,
+		isContradiction: finalized.isContradiction
+	};
+}
+
 // Operators each visual field understands. A key using any other operator is kept
 // as a raw rule so "Apply to Tree" never silently drops part of the filter.
 const SUPPORTED_FILTER_OPS = {
@@ -1592,21 +2277,89 @@ function setJsonSyncStatus(kind, text) {
 	badge.textContent = text;
 }
 
-function updateCodeViewers(ast, skipFilterEditor) {
+function updateInvertBanner(compiled) {
+	if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+	const invBadge = document.getElementById('results-inverted-badge');
+	if (invBadge) invBadge.hidden = !state.invertQuery;
+
+	const banner = document.getElementById('rt-invert-banner');
+	if (!banner) return;
+	if (!state.invertQuery) {
+		banner.hidden = true;
+		banner.innerHTML = '';
+		banner.classList.remove('has-warning');
+		return;
+	}
+
+	const warnings = (compiled && compiled.warnings) || [];
+	const isContradiction = !!(compiled && compiled.isContradiction);
+	const isEmpty = !!(compiled && compiled.isEmpty);
+
+	let headline = '⊘ Inverted query active — showing assets that do NOT match the rules below.';
+	if (isContradiction) {
+		headline = '⊘ Inverted query is a contradiction — no assets can match.';
+	} else if (isEmpty && warnings.length === 0) {
+		headline = '⊘ Invert is active, but there are no active conditions yet — add a condition to invert.';
+	} else if (isEmpty && warnings.length > 0) {
+		headline = '⊘ Could not invert the active condition(s).';
+	}
+
+	const smartNote = (state.searchMode === 'smart' && state.smartQuery && state.smartQuery.trim())
+		? '<div class="rt-invert-banner-note">Smart Search inverts metadata filter rules only (the semantic phrase is not inverted).</div>'
+		: '';
+	const warningList = warnings.length > 0
+		? `<ul class="rt-invert-warnings">${warnings.map(w => `<li>${escapeHtml(w)}</li>`).join('')}</ul>`
+		: '';
+
+	banner.classList.toggle('has-warning', warnings.length > 0 || isContradiction);
+	banner.innerHTML = `
+		<div class="rt-invert-banner-body">
+			<div class="rt-invert-banner-title">${escapeHtml(headline)}</div>
+			${smartNote}
+			${warningList}
+		</div>
+		<button type="button" class="btn btn-xs btn-ghost rt-invert-banner-off" onclick="rtToggleInvertQuery()">Turn off</button>
+	`;
+	banner.hidden = false;
+}
+
+function updateCodeViewers(compiledOrAst, skipFilterEditor) {
+	const isCompiledObj = !!(compiledOrAst && Object.prototype.hasOwnProperty.call(compiledOrAst, 'ast') && Object.prototype.hasOwnProperty.call(compiledOrAst, 'baseAst'));
+	const ast = isCompiledObj ? compiledOrAst.ast : compiledOrAst;
+	const baseAst = isCompiledObj ? compiledOrAst.baseAst : compiledOrAst;
+	const warnings = isCompiledObj ? (compiledOrAst.warnings || []) : [];
+	const isContradiction = isCompiledObj ? !!compiledOrAst.isContradiction : false;
+
 	const jsonStr = (ast && Object.keys(ast).length > 0) ? JSON.stringify(ast, null, 2) : '{}';
 	const filterEditor = document.getElementById('filter-json-editor');
 	if (filterEditor && !skipFilterEditor) {
 		filterEditor.value = jsonStr;
-		setJsonSyncStatus('valid', '✓ Synced with Tree');
+		if (state.invertQuery) {
+			if (isContradiction) {
+				setJsonSyncStatus('dirty', '⊘ Inverted (matches 0 assets)');
+			} else if (warnings.length > 0) {
+				setJsonSyncStatus('dirty', '⚠️ Inverted with warnings');
+			} else {
+				setJsonSyncStatus('valid', '⊘ Synced with Tree (Inverted)');
+			}
+		} else {
+			setJsonSyncStatus('valid', '✓ Synced with Tree');
+		}
 	}
 
 	// Update URL query string without reloading
 	const url = new URL(window.location.href);
 	const defaults = state.defaults || { sampleSize: 24, searchMode: 'random', includeVideos: true, includeArchived: false };
-	if (jsonStr && jsonStr !== '{}') {
-		url.searchParams.set('filter', JSON.stringify(ast));
+	const baseJsonCompact = (baseAst && Object.keys(baseAst).length > 0) ? JSON.stringify(baseAst) : '{}';
+	if (baseJsonCompact !== '{}') {
+		url.searchParams.set('filter', baseJsonCompact);
 	} else {
 		url.searchParams.delete('filter');
+	}
+	if (state.invertQuery) {
+		url.searchParams.set('invert', '1');
+	} else {
+		url.searchParams.delete('invert');
 	}
 	if (state.selectedUser) {
 		url.searchParams.set('user', state.selectedUser);
@@ -1682,10 +2435,13 @@ function updateRequestAndCurlPreviews() {
 }
 
 function syncFromRuleTree(opts = {}) {
-	const ast = compileGroupToAST(state.ruleTree);
-	updateCodeViewers(ast, opts.skipFilterEditor);
+	const compiled = compileRuleTree(state.ruleTree, { invert: state.invertQuery });
+	state.lastCompileContradiction = compiled.isContradiction;
+	state.lastCompileWarnings = compiled.warnings;
+	updateInvertBanner(compiled);
+	updateCodeViewers(compiled, opts.skipFilterEditor);
 	if (!profileHistoryApplying) recordProfileHistory();
-	scheduleLiveSearch(JSON.stringify(ast));
+	scheduleLiveSearch(JSON.stringify(compiled.ast));
 }
 
 function scheduleLiveSearch(filterJsonStr, delay = 220) {
@@ -1718,6 +2474,12 @@ async function runLiveSearch(filterJsonStr) {
 		// Nothing to search for yet; show a hint instead of an error.
 		renderSearchResults({ assets: [], total: 0, totalExact: true });
 		if (countBadge) countBadge.textContent = 'Type a phrase and press Enter';
+		return;
+	}
+	if (state.invertQuery && state.lastCompileContradiction) {
+		state.lastRequestBodyJson = '{}';
+		updateRequestAndCurlPreviews();
+		renderSearchResults({ assets: [], total: 0, totalExact: true, countPending: false });
 		return;
 	}
 	if (countBadge) countBadge.textContent = 'Searching Immich...';
@@ -2123,6 +2885,7 @@ async function bootstrapApp() {
 	const initialLimit = urlParams.get('limit') || '';
 	const initialVideos = urlParams.get('videos');
 	const initialArchived = urlParams.get('archived');
+	const initialInvert = urlParams.get('invert') === '1';
 
 	try {
 		const resp = await fetch('/api/bootstrap' + (initialUser ? `?user=${encodeURIComponent(initialUser)}` : ''));
@@ -2178,6 +2941,7 @@ async function bootstrapApp() {
 		if (initialArchived === '0' || initialArchived === '1') {
 			state.includeArchived = initialArchived === '1';
 		}
+		state.invertQuery = initialInvert;
 
 		syncToolbarControls();
 
@@ -2499,6 +3263,7 @@ function applyJsonEditorToTree() {
 	const text = (editor.value || '').trim();
 
 	if (!text || text === '{}') {
+		state.invertQuery = false;
 		state.ruleTree = { id: 'root', type: 'group', combiner: 'AND', children: [] };
 		renderRuleTree();
 		syncFromRuleTree();
@@ -2513,6 +3278,7 @@ function applyJsonEditorToTree() {
 		}
 		const targetAst = (parsed.filter && typeof parsed.filter === 'object') ? parsed.filter : parsed;
 		const group = astToRuleGroup(targetAst);
+		state.invertQuery = false;
 		state.ruleTree = group || { id: 'root', type: 'group', combiner: 'AND', children: [] };
 		renderRuleTree();
 		syncFromRuleTree({ skipFilterEditor: false });
@@ -2586,7 +3352,7 @@ function isLocalPendingProfileNewer(localProfile, serverProfile) {
 	const profileFields = [
 		'id', 'name', 'isDefault', 'filterJson', 'ruleTree', 'history', 'historyIndex',
 		'searchMode', 'smartQuery', 'user', 'limit', 'orderByField', 'orderByDirection',
-		'includeVideos', 'includeArchived'
+		'includeVideos', 'includeArchived', 'invertQuery'
 	];
 	const hasSameSavedData = profileFields.every(field =>
 		JSON.stringify(localProfile[field]) === JSON.stringify(serverProfile[field])
@@ -2751,8 +3517,9 @@ function updateProfileActionLabels() {
 }
 
 function getProfileSnapshot() {
+	const compiled = compileRuleTree(state.ruleTree, { invert: state.invertQuery });
 	return {
-		filterJson: JSON.stringify(compileGroupToAST(state.ruleTree)),
+		filterJson: JSON.stringify(compiled.ast),
 		ruleTree: JSON.parse(JSON.stringify(state.ruleTree)),
 		searchMode: state.searchMode,
 		smartQuery: state.smartQuery,
@@ -2761,7 +3528,8 @@ function getProfileSnapshot() {
 		orderByField: state.orderByField,
 		orderByDirection: state.orderByDirection,
 		includeVideos: state.includeVideos,
-		includeArchived: state.includeArchived
+		includeArchived: state.includeArchived,
+		invertQuery: state.invertQuery
 	};
 }
 
@@ -2987,6 +3755,12 @@ function getHistoryFilterChange(previousTree, nextTree, includeMetadata = false)
 function getHistoryDescription(previous, next, includeMetadata = false) {
 	if (JSON.stringify(previous.ruleTree) !== JSON.stringify(next.ruleTree)) {
 		return getHistoryFilterChange(previous.ruleTree, next.ruleTree, includeMetadata);
+	}
+	if (!!previous.invertQuery !== !!next.invertQuery) {
+		return {
+			label: next.invertQuery ? 'Inverted query' : 'Removed query inversion',
+			detail: next.invertQuery ? 'Showing assets that do not match the rule tree' : 'Showing assets matching the rule tree'
+		};
 	}
 	if (previous.searchMode !== next.searchMode) {
 		const modes = { random: 'Random sample', metadata: 'Sorted timeline', smart: 'Smart search' };
@@ -3383,6 +4157,7 @@ function applyProfileSnapshot(snapshot) {
 	state.orderByDirection = snapshot.orderByDirection || 'desc';
 	state.includeVideos = snapshot.includeVideos !== false;
 	state.includeArchived = !!snapshot.includeArchived;
+	state.invertQuery = !!snapshot.invertQuery;
 
 	const accountSelect = document.getElementById('account-select');
 	if (accountSelect) accountSelect.value = state.selectedUser;
@@ -3448,7 +4223,9 @@ function applyProfile(profileId) {
 	if (selectEl) selectEl.value = profileId;
 
 	if (!profileId) {
-		updateCodeViewers(compileGroupToAST(state.ruleTree), true);
+		const compiled = compileRuleTree(state.ruleTree, { invert: state.invertQuery });
+		updateInvertBanner(compiled);
+		updateCodeViewers(compiled, true);
 		renderProfileHistory();
 		updateProfileActionLabels();
 		return;
@@ -3462,7 +4239,9 @@ function applyProfile(profileId) {
 		try {
 			if (prof.ruleTree && typeof prof.ruleTree === 'object') {
 				state.ruleTree = JSON.parse(JSON.stringify(prof.ruleTree));
+				state.invertQuery = !!prof.invertQuery;
 			} else if (prof.filterJson) {
+				state.invertQuery = false;
 				try {
 					const ast = JSON.parse(prof.filterJson);
 					const group = astToRuleGroup(ast);
@@ -3470,6 +4249,8 @@ function applyProfile(profileId) {
 				} catch (e) {
 					console.warn('Error parsing profile filterJson:', e);
 				}
+			} else {
+				state.invertQuery = !!prof.invertQuery;
 			}
 
 			if (prof.searchMode) state.searchMode = prof.searchMode;
@@ -3539,9 +4320,16 @@ function openSaveProfileModal(asCopy = false) {
 		confirmButton.textContent = asCopy ? 'Save Copy' : 'Save Profile';
 	}
 
+	const filterEl = document.getElementById('profile-summary-filter');
 	const modeEl = document.getElementById('profile-summary-mode');
 	const userEl = document.getElementById('profile-summary-user');
 	const togglesEl = document.getElementById('profile-summary-toggles');
+
+	if (filterEl) {
+		filterEl.textContent = state.invertQuery
+			? '🌲 Current Rule Tree & Filter JSON criteria (Inverted)'
+			: '🌲 Current Rule Tree & Filter JSON criteria';
+	}
 
 	if (modeEl) modeEl.textContent = `⚡ Mode: ${{ metadata: 'Sorted Timeline', smart: `Smart Search "${state.smartQuery}"` }[state.searchMode] || 'Random Sample'}` + (state.searchMode === 'metadata' ? ` (${state.orderByField} ${state.orderByDirection.toUpperCase()})` : '');
 	if (userEl) userEl.textContent = `👤 Account: ${state.selectedUser ? `@${state.selectedUser}` : 'All Accounts'}`;
@@ -3584,6 +4372,7 @@ async function handleSaveProfileSubmit(e) {
 		orderByDirection: state.orderByDirection,
 		includeVideos: state.includeVideos,
 		includeArchived: state.includeArchived,
+		invertQuery: state.invertQuery,
 		updatedAt: new Date().toISOString(),
 		history: [{
 			label: copiedFrom ? `Copied from ${copiedFrom}` : 'Profile saved',
@@ -4137,6 +4926,7 @@ document.addEventListener('DOMContentLoaded', () => {
 	const clearFilterBtn = document.getElementById('btn-clear-filter');
 	if (clearFilterBtn) {
 		clearFilterBtn.addEventListener('click', () => {
+			state.invertQuery = false;
 			state.ruleTree = { id: 'root', type: 'group', combiner: 'AND', children: [] };
 			renderRuleTree();
 			syncFromRuleTree();

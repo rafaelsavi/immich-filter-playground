@@ -29,6 +29,7 @@ type SearchProfile struct {
 	OrderByDirection string                `json:"orderByDirection,omitempty"`
 	IncludeVideos    *bool                 `json:"includeVideos,omitempty"`
 	IncludeArchived  *bool                 `json:"includeArchived,omitempty"`
+	InvertQuery      bool                  `json:"invertQuery,omitempty"`
 	CreatedAt        time.Time             `json:"createdAt"`
 	UpdatedAt        time.Time             `json:"updatedAt"`
 }

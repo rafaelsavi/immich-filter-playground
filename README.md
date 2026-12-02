@@ -13,6 +13,7 @@ A modern, standalone visual filter designer and testing playground for the **Imm
 
 - **🌲 Visual Nested Rule Tree**:
   - Nest `ALL (AND)` and `ANY (OR)` logic groups to arbitrary depths.
+  - Non-destructive **⇄ Invert** toggle: flips the entire query to its logical complement via De Morgan's laws and true-complement null handling (`eq: null` included for nullable fields) without modifying your visual rule tree, synced to URL parameters (`?invert=1`), undo/redo history, and saved profiles.
   - Supports Immich Search API v2 fields including People, Albums, Tags, Locations, Camera/Lens, Date Taken, Date Added (`createdAt`), Original Path, File Size, Rating, OCR, and nullable (`is empty` / `is not empty`) checks.
   - Automatically compiles and normalizes nested criteria into valid Immich Search API v2 `SearchFilter` JSON while preserving unrecognized/advanced JSON fields losslessly as raw rules.
   - Live auto-complete and dropdown options populated dynamically from your own Immich instance (People, Albums, Tags, Countries, States, Cities, Cameras, Makes, and Lenses).
@@ -20,7 +21,7 @@ A modern, standalone visual filter designer and testing playground for the **Imm
 - **📁 Search Profiles & Quick Switching**:
   - Save your favourite search filters and query parameters into named profiles.
   - Quick-switch between custom saved profiles via a dedicated dropdown, and export/import profiles as JSON files (`⇩ Export` / `⇧ Import`).
-  - Profiles remember rule trees, search modes (including Smart Search phrases), target user accounts, sort settings, and video/archive options.
+  - Profiles remember rule trees, query inversion state, search modes (including Smart Search phrases), target user accounts, sort settings, and video/archive options.
   - Per-profile modification history with undo/redo, persisted alongside profiles.
   - Changes to a selected profile stay as drafts until **Save Changes** is clicked; switching profiles prompts to save, discard, or cancel. Use **Rename** to rename the selected profile directly, or **Save as Copy** to save edits as a separate profile without replacing the original.
   - Synchronized via backend API (`/api/profiles`) with seamless local browser persistence fallback.

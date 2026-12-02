@@ -286,3 +286,329 @@ test('non-null ne operator falls back to raw rule without data loss', () => {
 	assert.equal(tree.children.every(c => c.field === 'raw'), true);
 	assert.deepEqual(compile(tree), ast);
 });
+
+const compileInvert = tree => call('compileRuleTree', tree, { invert: true });
+
+test('invert empty tree or inactive placeholder rules yields empty filter without contradiction', () => {
+	const resEmpty = compileInvert(group('AND', []));
+	assert.deepEqual(resEmpty.ast, {});
+	assert.equal(resEmpty.isEmpty, true);
+	assert.equal(resEmpty.isContradiction, false);
+
+	const resPlaceholder = compileInvert(group('AND', [
+		rule('people', 'all', []),
+		rule('date', 'after', '')
+	]));
+	assert.deepEqual(resPlaceholder.ast, {});
+	assert.equal(resPlaceholder.isEmpty, true);
+	assert.equal(resPlaceholder.isContradiction, false);
+});
+
+test('invert booleans flips eq value', () => {
+	for (const [field, apiKey] of [
+		['favorite', 'isFavorite'],
+		['has_people', 'hasPeople'],
+		['has_albums', 'hasAlbums'],
+		['has_tags', 'hasTags']
+	]) {
+		const resTrue = compileInvert(group('AND', [rule(field, 'true', true)]));
+		assert.deepEqual(resTrue.ast, { [apiKey]: { eq: false } });
+		const resFalse = compileInvert(group('AND', [rule(field, 'false', false)]));
+		assert.deepEqual(resFalse.ast, { [apiKey]: { eq: true } });
+	}
+});
+
+test('invert IDsFilter handles any, none, single all, and multi-id all', () => {
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('albums', 'any', ['a1', 'a2'])])).ast,
+		{ albumIds: { none: ['a1', 'a2'] } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('tags', 'none', ['t1'])])).ast,
+		{ tagIds: { any: ['t1'] } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('people', 'all', ['p1'])])).ast,
+		{ personIds: { none: ['p1'] } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('people', 'all', ['p1', 'p2'])])).ast,
+		{ or: [{ personIds: { none: ['p1'] } }, { personIds: { none: ['p2'] } }] }
+	);
+});
+
+test('invert nullable string fields includes eq:null for true complement', () => {
+	for (const [field, apiKey] of [
+		['country', 'country'],
+		['state', 'state'],
+		['city', 'city'],
+		['camera', 'model'],
+		['make', 'make'],
+		['lens', 'lensModel']
+	]) {
+		assert.deepEqual(
+			compileInvert(group('AND', [rule(field, 'in', ['X', 'Y'])])).ast,
+			{ or: [{ [apiKey]: { notIn: ['X', 'Y'] } }, { [apiKey]: { eq: null } }] }
+		);
+		assert.deepEqual(
+			compileInvert(group('AND', [rule(field, 'eq', ['X'])])).ast,
+			{ or: [{ [apiKey]: { notIn: ['X'] } }, { [apiKey]: { eq: null } }] }
+		);
+		assert.deepEqual(
+			compileInvert(group('AND', [rule(field, 'notIn', ['X'])])).ast,
+			{ or: [{ [apiKey]: { in: ['X'] } }, { [apiKey]: { eq: null } }] }
+		);
+		assert.deepEqual(
+			compileInvert(group('AND', [rule(field, 'isNull', [])])).ast,
+			{ [apiKey]: { ne: null } }
+		);
+		assert.deepEqual(
+			compileInvert(group('AND', [rule(field, 'isNotNull', [])])).ast,
+			{ [apiKey]: { eq: null } }
+		);
+	}
+});
+
+test('invert rating includes eq:null and preserves 0', () => {
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('rating', 'gte', 4)])).ast,
+		{ or: [{ rating: { lt: 4 } }, { rating: { eq: null } }] }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('rating', 'lte', 2)])).ast,
+		{ or: [{ rating: { gt: 2 } }, { rating: { eq: null } }] }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('rating', 'eq', 0)])).ast,
+		{ or: [{ rating: { ne: 0 } }, { rating: { eq: null } }] }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('rating', 'isNull', 3)])).ast,
+		{ rating: { ne: null } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('rating', 'isNotNull', 3)])).ast,
+		{ rating: { eq: null } }
+	);
+});
+
+test('invert dates handles after, before, between, and disjoint OR intervals', () => {
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('date', 'after', '', { dateAfter: '2025-01-01' })])).ast,
+		{ takenAt: { lt: '2025-01-01' } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('created_date', 'before', '', { dateBefore: '2025-12-31' })])).ast,
+		{ createdAt: { gt: '2025-12-31' } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('date', 'between', '', { dateAfter: '2025-01-01', dateBefore: '2025-03-31' })])).ast,
+		{ or: [{ takenAt: { lt: '2025-01-01' } }, { takenAt: { gt: '2025-03-31' } }] }
+	);
+
+	// OR of two disjoint date ranges inverted -> 3 complementary intervals
+	const disjointRes = compileInvert(group('OR', [
+		rule('date', 'between', '', { dateAfter: '2025-01-01', dateBefore: '2025-03-31' }),
+		rule('date', 'between', '', { dateAfter: '2025-06-01', dateBefore: '2025-08-31' })
+	]));
+	assert.deepEqual(disjointRes.ast, {
+		or: [
+			{ takenAt: { lt: '2025-01-01' } },
+			{ takenAt: { gt: '2025-03-31', lt: '2025-06-01' } },
+			{ takenAt: { gt: '2025-08-31' } }
+		]
+	});
+});
+
+test('invert file_size, pattern fields, media_type, and visibility', () => {
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('file_size', 'gte', 10, { sizeUnit: 'MB' })])).ast,
+		{ fileSizeInBytes: { lt: 10485760 } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('file_size', 'lte', 0, { sizeUnit: 'B' })])).ast,
+		{ fileSizeInBytes: { gt: 0 } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('file_size', 'eq', 5, { sizeUnit: 'KB' })])).ast,
+		{ fileSizeInBytes: { ne: 5120 } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('description', 'like', 'sunset')])).ast,
+		{ description: { notLike: 'sunset' } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('description', 'notLike', 'blur')])).ast,
+		{ description: { like: 'blur' } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('original_path', 'eq', '/Photos/test.jpg')])).ast,
+		{ originalPath: { ne: '/Photos/test.jpg' } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('filename', 'startsWith', 'IMG_')])).ast,
+		{ originalFileName: { notLike: 'IMG\\_%%'.slice(0, -1) } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('filename', 'endsWith', '.png')])).ast,
+		{ originalFileName: { notLike: '%.png' } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('media_type', 'VIDEO', 'VIDEO')])).ast,
+		{ type: { notIn: ['VIDEO'] } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('media_type', 'MOTION', 'MOTION')])).ast,
+		{ isMotion: { eq: false } }
+	);
+	assert.deepEqual(
+		compileInvert(group('AND', [rule('visibility', 'archive', 'archive')])).ast,
+		{ visibility: { notIn: ['archive'] } }
+	);
+});
+
+test('invert De Morgan laws, contradiction collapsing, and common-factor hoisting', () => {
+	// AND(Fav=true, Country in [Japan]) -> 3 OR branches
+	assert.deepEqual(
+		compileInvert(group('AND', [
+			rule('favorite', 'true', true),
+			rule('country', 'in', ['Japan'])
+		])).ast,
+		{
+			or: [
+				{ isFavorite: { eq: false } },
+				{ country: { notIn: ['Japan'] } },
+				{ country: { eq: null } }
+			]
+		}
+	);
+
+	// OR(Country in [Japan], Country in [Italy]) -> collapses contradictions to 2 branches
+	assert.deepEqual(
+		compileInvert(group('OR', [
+			rule('country', 'in', ['Japan']),
+			rule('country', 'in', ['Italy'])
+		])).ast,
+		{
+			or: [
+				{ country: { notIn: ['Japan', 'Italy'] } },
+				{ country: { eq: null } }
+			]
+		}
+	);
+
+	// OR(Fav=true, Rating >= 4) -> hoists common isFavorite=false beside Rating OR branches
+	assert.deepEqual(
+		compileInvert(group('OR', [
+			rule('favorite', 'true', true),
+			rule('rating', 'gte', 4)
+		])).ast,
+		{
+			isFavorite: { eq: false },
+			or: [
+				{ rating: { lt: 4 } },
+				{ rating: { eq: null } }
+			]
+		}
+	);
+
+	// Nested AND(A, OR(B, C)) -> NOT A OR (NOT B AND NOT C)
+	const nested = compileInvert(group('AND', [
+		rule('favorite', 'true', true),
+		group('OR', [
+			rule('has_tags', 'true', true),
+			rule('has_albums', 'true', true)
+		])
+	]));
+	assert.deepEqual(nested.ast, {
+		or: [
+			{ isFavorite: { eq: false } },
+			{ hasTags: { eq: false }, hasAlbums: { eq: false } }
+		]
+	});
+
+	// Nested OR(A, AND(B, C)) -> (NOT A AND NOT B) OR (NOT A AND NOT C) -> hoists NOT A
+	const nested2 = compileInvert(group('OR', [
+		rule('favorite', 'true', true),
+		group('AND', [
+			rule('has_tags', 'true', true),
+			rule('has_albums', 'true', true)
+		])
+	]));
+	assert.deepEqual(nested2.ast, {
+		isFavorite: { eq: false },
+		or: [
+			{ hasTags: { eq: false } },
+			{ hasAlbums: { eq: false } }
+		]
+	});
+});
+
+test('invert detects logical contradictions', () => {
+	const boolContra = compileInvert(group('OR', [
+		rule('favorite', 'true', true),
+		rule('favorite', 'false', false)
+	]));
+	assert.equal(boolContra.isContradiction, true);
+	assert.deepEqual(boolContra.ast, {});
+
+	const dateContra = compileInvert(group('OR', [
+		rule('date', 'before', '', { dateBefore: '2025-01-10' }),
+		rule('date', 'after', '', { dateAfter: '2025-01-11' })
+	]));
+	assert.equal(dateContra.isContradiction, true);
+	assert.deepEqual(dateContra.ast, {});
+});
+
+test('invert warns on uninvertible OCR rule and skips it while preserving siblings', () => {
+	const onlyOcr = compileInvert(group('AND', [rule('ocr', 'matches', 'receipt')]));
+	assert.equal(onlyOcr.isEmpty, true);
+	assert.equal(onlyOcr.warnings.length, 1);
+	assert.match(onlyOcr.warnings[0], /OCR Text/);
+
+	const mixed = compileInvert(group('AND', [
+		rule('ocr', 'matches', 'receipt'),
+		rule('favorite', 'true', true)
+	]));
+	assert.deepEqual(mixed.ast, { isFavorite: { eq: false } });
+	assert.equal(mixed.warnings.length, 1);
+});
+
+test('invert handles raw rules accurately', () => {
+	const rawTree = call('astToRuleGroup', {
+		libraryId: { eq: 'lib-1' },
+		type: { in: ['IMAGE', 'VIDEO'] },
+		rating: { gt: 2 }
+	});
+	const res = compileInvert(rawTree);
+	assert.deepEqual(res.ast, {
+		or: [
+			{ libraryId: { ne: 'lib-1' } },
+			{ type: { notIn: ['IMAGE', 'VIDEO'] } },
+			{ rating: { lte: 2 } },
+			{ rating: { eq: null } }
+		]
+	});
+	assert.equal(res.warnings.length, 0);
+});
+
+test('invert ignores inactive rules alongside active rules', () => {
+	const res = compileInvert(group('AND', [
+		rule('country', 'in', ['Japan']),
+		rule('people', 'all', [])
+	]));
+	assert.deepEqual(res.ast, {
+		or: [
+			{ country: { notIn: ['Japan'] } },
+			{ country: { eq: null } }
+		]
+	});
+});
+
+test('getHistoryDescription reports query inversion toggles', () => {
+	const tree = group('AND', [rule('favorite', 'true', true)]);
+	const descOn = call('getHistoryDescription', { ruleTree: tree, invertQuery: false }, { ruleTree: tree, invertQuery: true });
+	assert.equal(descOn.label, 'Inverted query');
+	const descOff = call('getHistoryDescription', { ruleTree: tree, invertQuery: true }, { ruleTree: tree, invertQuery: false });
+	assert.equal(descOff.label, 'Removed query inversion');
+});

@@ -244,3 +244,45 @@ test('updateProfileActionLabels manages Rename, Delete, Discard, and Save visibi
 	assert.equal(states.cleanPending.renameHidden, false);
 	assert.equal(states.cleanPending.deleteHidden, false);
 });
+
+test('getProfileSnapshot and isLocalPendingProfileNewer track invertQuery changes', () => {
+	const sb = createSandbox();
+	const result = JSON.parse(vm.runInContext(`(() => {
+		state.ruleTree = {
+			id: 'root',
+			type: 'group',
+			combiner: 'AND',
+			children: [{ id: 'r_1', type: 'rule', field: 'favorite', operator: 'true', value: true }]
+		};
+		state.invertQuery = true;
+		const snapInv = getProfileSnapshot();
+
+		const base = {
+			id: 'prof_1',
+			name: 'Favs',
+			filterJson: '{"isFavorite":{"eq":true}}',
+			ruleTree: state.ruleTree,
+			invertQuery: false,
+			updatedAt: '2026-12-01T10:00:00Z'
+		};
+		const invertedLocal = {
+			...base,
+			filterJson: snapInv.filterJson,
+			invertQuery: true,
+			updatedAt: '2026-12-02T10:00:00Z'
+		};
+		const newerWhenDiffInvert = isLocalPendingProfileNewer(invertedLocal, base);
+		const sameWhenMatchingInvert = isLocalPendingProfileNewer(invertedLocal, { ...invertedLocal });
+
+		return JSON.stringify({
+			snapInv,
+			newerWhenDiffInvert,
+			sameWhenMatchingInvert
+		});
+	})()`, sb));
+
+	assert.equal(result.snapInv.invertQuery, true);
+	assert.equal(result.snapInv.filterJson, '{"isFavorite":{"eq":false}}');
+	assert.equal(result.newerWhenDiffInvert, true);
+	assert.equal(result.sameWhenMatchingInvert, false);
+});

@@ -43,6 +43,11 @@
 	--violet-light: #7c3aed;
 	--violet-dark: #a78bfa;
 
+	--invert-color-light: #be123c;
+	--invert-color-dark: #fb7185;
+	--invert-soft-light: #ffe4e6;
+	--invert-soft-dark: #4c0519;
+
 	--scrollbar-thumb-light: #94a3b8;
 	--scrollbar-thumb-dark: #475569;
 	--scrollbar-track-light: #f1f5f9;
@@ -62,6 +67,8 @@
 	--accent-soft: var(--accent-soft-light);
 	--focus-ring: var(--focus-ring-light);
 	--violet-color: var(--violet-light);
+	--invert-color: var(--invert-color-light);
+	--invert-soft: var(--invert-soft-light);
 	--scrollbar-thumb: var(--scrollbar-thumb-light);
 	--scrollbar-track: var(--scrollbar-track-light);
 
@@ -80,6 +87,8 @@
 		--accent-soft: var(--accent-soft-dark);
 		--focus-ring: var(--focus-ring-dark);
 		--violet-color: var(--violet-dark);
+		--invert-color: var(--invert-color-dark);
+		--invert-soft: var(--invert-soft-dark);
 		--scrollbar-thumb: var(--scrollbar-thumb-dark);
 		--scrollbar-track: var(--scrollbar-track-dark);
 	}
@@ -99,6 +108,8 @@
 		--accent-soft: light-dark(var(--accent-soft-light), var(--accent-soft-dark));
 		--focus-ring: light-dark(var(--focus-ring-light), var(--focus-ring-dark));
 		--violet-color: light-dark(var(--violet-light), var(--violet-dark));
+		--invert-color: light-dark(var(--invert-color-light), var(--invert-color-dark));
+		--invert-soft: light-dark(var(--invert-soft-light), var(--invert-soft-dark));
 		--scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
 		--scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
 	}
@@ -132,6 +143,8 @@
 	--accent-soft: var(--accent-soft-light);
 	--focus-ring: var(--focus-ring-light);
 	--violet-color: var(--violet-light);
+	--invert-color: var(--invert-color-light);
+	--invert-soft: var(--invert-soft-light);
 	--scrollbar-thumb: var(--scrollbar-thumb-light);
 	--scrollbar-track: var(--scrollbar-track-light);
 }
@@ -151,6 +164,8 @@
 	--accent-soft: var(--accent-soft-dark);
 	--focus-ring: var(--focus-ring-dark);
 	--violet-color: var(--violet-dark);
+	--invert-color: var(--invert-color-dark);
+	--invert-soft: var(--invert-soft-dark);
 	--scrollbar-thumb: var(--scrollbar-thumb-dark);
 	--scrollbar-track: var(--scrollbar-track-dark);
 }
@@ -762,6 +777,95 @@ p, blockquote, li, .pretty-text {
 	color: #ffffff;
 }
 
+.rt-invert-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.3rem;
+	min-height: 28px;
+	padding: 0.22rem 0.65rem;
+	font-size: 0.74rem;
+	font-weight: 700;
+	border: 1px solid var(--border-strong);
+	border-radius: 0.4rem;
+	background: var(--bg-subtle);
+	color: var(--text-secondary);
+	cursor: pointer;
+	transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.rt-invert-btn:hover {
+	background: var(--bg-elevated);
+	color: var(--text-primary);
+	border-color: var(--invert-color);
+}
+
+.rt-invert-btn:focus-visible {
+	outline: 2px solid var(--invert-color);
+	outline-offset: 2px;
+}
+
+.rt-invert-btn.active,
+.rt-invert-btn[aria-pressed="true"] {
+	background: #be123c;
+	border-color: #be123c;
+	color: #ffffff;
+}
+
+.rt-group.rt-root.rt-inverted {
+	border-color: var(--invert-color);
+}
+
+.rt-group.rt-root.rt-inverted > .rt-group-children {
+	border-left-color: var(--invert-color);
+	border-left-style: dashed;
+}
+
+.rt-invert-banner {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 0.65rem;
+	margin-bottom: 0.75rem;
+	padding: 0.55rem 0.75rem;
+	border-radius: 0.5rem;
+	background: var(--invert-soft);
+	border: 1px solid var(--invert-color);
+	color: var(--text-primary);
+	font-size: 0.78rem;
+}
+
+.rt-invert-banner.has-warning {
+	background: rgba(245, 158, 11, 0.14);
+	border-color: rgba(245, 158, 11, 0.55);
+}
+
+.rt-invert-banner-body {
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+	min-width: 0;
+}
+
+.rt-invert-banner-title {
+	font-weight: 600;
+}
+
+.rt-invert-banner-note {
+	font-size: 0.73rem;
+	color: var(--text-secondary);
+}
+
+.rt-invert-warnings {
+	margin: 0.2rem 0 0;
+	padding-left: 1.15rem;
+	font-size: 0.73rem;
+	color: var(--text-secondary);
+}
+
+.rt-invert-banner-off {
+	flex-shrink: 0;
+}
+
 .rt-group-hint {
 	font-size: 0.78rem;
 	color: var(--text-secondary);
@@ -1235,6 +1339,19 @@ p, blockquote, li, .pretty-text {
 	font-weight: 700;
 	background: rgba(16, 185, 129, 0.15);
 	color: #10b981;
+}
+
+.inverted-badge {
+	display: inline-flex;
+	align-items: center;
+	padding: 0.2rem 0.6rem;
+	border-radius: 9999px;
+	font-size: 0.72rem;
+	font-weight: 700;
+	letter-spacing: 0.03em;
+	background: var(--invert-soft);
+	color: var(--invert-color);
+	border: 1px solid var(--invert-color);
 }
 
 /* Mode Selector (Random Sample vs Sorted Timeline) */

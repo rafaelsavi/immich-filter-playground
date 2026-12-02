@@ -433,3 +433,98 @@ func TestImportProfilesEndpoint(t *testing.T) {
 		t.Errorf("expected prof_keep to be updated to 'Beta Updated', got %q", betaName)
 	}
 }
+
+func TestRenameProfileEndpoint(t *testing.T) {
+	profilesPath := filepath.Join(t.TempDir(), "profiles.json")
+	cfg := config.Default()
+	cfg.Server.ProfilesFile = profilesPath
+	srv := New(cfg, "1.9.0")
+
+	// 1. Seed a profile with filter, searchMode, and history
+	saveBody := `{"id":"custom_id_1","name":"Original Name","searchMode":"metadata","filterJson":"{\"isFavorite\":{\"eq\":true}}","history":[{"label":"Profile saved","timestamp":"2026-11-16T16:00:00Z","snapshot":{"searchMode":"metadata","ruleTree":{"id":"root","type":"group","combiner":"AND","children":[]}}}],"historyIndex":0}`
+	recSave := httptest.NewRecorder()
+	srv.ServeHTTP(recSave, httptest.NewRequest(http.MethodPost, "/api/profiles", bytes.NewBufferString(saveBody)))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("expected 200 saving seed profile, got %d (%s)", recSave.Code, recSave.Body.String())
+	}
+	var seedResp struct {
+		Profile SearchProfile `json:"profile"`
+	}
+	if err := json.Unmarshal(recSave.Body.Bytes(), &seedResp); err != nil {
+		t.Fatalf("unmarshal seed response: %v", err)
+	}
+
+	// 2. Rename with surrounding whitespace -> trims name, preserves other fields
+	recRename := httptest.NewRecorder()
+	srv.ServeHTTP(recRename, httptest.NewRequest(http.MethodPatch, "/api/profiles/custom_id_1", bytes.NewBufferString(`{"name":"  Summer Highlights  "}`)))
+	if recRename.Code != http.StatusOK {
+		t.Fatalf("expected 200 from PATCH /api/profiles/custom_id_1, got %d (%s)", recRename.Code, recRename.Body.String())
+	}
+	var renameResp struct {
+		Profile SearchProfile `json:"profile"`
+	}
+	if err := json.Unmarshal(recRename.Body.Bytes(), &renameResp); err != nil {
+		t.Fatalf("unmarshal rename response: %v", err)
+	}
+	if renameResp.Profile.Name != "Summer Highlights" {
+		t.Fatalf("expected trimmed name 'Summer Highlights', got %q", renameResp.Profile.Name)
+	}
+	if renameResp.Profile.FilterJSON != seedResp.Profile.FilterJSON ||
+		renameResp.Profile.SearchMode != "metadata" ||
+		len(renameResp.Profile.History) != 1 ||
+		!renameResp.Profile.CreatedAt.Equal(seedResp.Profile.CreatedAt) {
+		t.Fatalf("expected non-name fields to be preserved, got %+v", renameResp.Profile)
+	}
+
+	// Verify persistence via GET /api/profiles
+	recGet := httptest.NewRecorder()
+	srv.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/profiles", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("expected 200 from GET /api/profiles, got %d", recGet.Code)
+	}
+	var listResp struct {
+		Profiles []SearchProfile `json:"profiles"`
+	}
+	if err := json.Unmarshal(recGet.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal list response: %v", err)
+	}
+	if len(listResp.Profiles) != 1 || listResp.Profiles[0].Name != "Summer Highlights" {
+		t.Fatalf("expected persisted renamed profile, got %+v", listResp.Profiles)
+	}
+
+	// 3. Empty/whitespace name returns 400
+	recEmpty := httptest.NewRecorder()
+	srv.ServeHTTP(recEmpty, httptest.NewRequest(http.MethodPatch, "/api/profiles/custom_id_1", bytes.NewBufferString(`{"name":"   "}`)))
+	if recEmpty.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty name, got %d", recEmpty.Code)
+	}
+
+	// 4. Invalid JSON returns 400
+	recInvalid := httptest.NewRecorder()
+	srv.ServeHTTP(recInvalid, httptest.NewRequest(http.MethodPatch, "/api/profiles/custom_id_1", bytes.NewBufferString(`{bad json`)))
+	if recInvalid.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid JSON, got %d", recInvalid.Code)
+	}
+
+	// 5. Nonexistent ID returns 404
+	recMissing := httptest.NewRecorder()
+	srv.ServeHTTP(recMissing, httptest.NewRequest(http.MethodPatch, "/api/profiles/does_not_exist", bytes.NewBufferString(`{"name":"New Name"}`)))
+	if recMissing.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown profile ID, got %d", recMissing.Code)
+	}
+
+	// 6. Corrupt profiles.json returns 500 and is not overwritten
+	corruptData := []byte(`{corrupt json`)
+	if err := os.WriteFile(profilesPath, corruptData, 0644); err != nil {
+		t.Fatalf("writing corrupt file: %v", err)
+	}
+	recCorrupt := httptest.NewRecorder()
+	srv.ServeHTTP(recCorrupt, httptest.NewRequest(http.MethodPatch, "/api/profiles/custom_id_1", bytes.NewBufferString(`{"name":"Should Fail"}`)))
+	if recCorrupt.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on corrupt profiles.json, got %d", recCorrupt.Code)
+	}
+	after, err := os.ReadFile(profilesPath)
+	if err != nil || !bytes.Equal(after, corruptData) {
+		t.Fatalf("expected corrupt profiles.json to remain untouched, got %q (err=%v)", string(after), err)
+	}
+}

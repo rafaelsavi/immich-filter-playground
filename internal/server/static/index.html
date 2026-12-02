@@ -101,6 +101,9 @@
 								<button type="button" class="btn btn-xs btn-ghost text-danger" id="btn-discard-profile" title="Discard unsaved profile changes" hidden>
 									<span>↺ Discard</span>
 								</button>
+								<button type="button" class="btn btn-xs btn-secondary" id="btn-rename-profile" title="Rename the selected profile" hidden>
+									<span aria-hidden="true">✏️</span><span>Rename</span>
+								</button>
 								<button type="button" class="btn btn-xs btn-secondary" id="btn-copy-profile" title="Create a separate profile from the current filter">
 									<span>⧉ Save as Copy</span>
 								</button>
@@ -111,8 +114,8 @@
 									<span>⇧ Import</span>
 								</button>
 								<input type="file" id="import-profiles-input" accept=".json,application/json" hidden>
-								<button type="button" class="btn btn-xs btn-ghost text-danger" id="btn-delete-profile" title="Delete selected custom profile" hidden>
-									<span>🗑️</span>
+								<button type="button" class="btn btn-xs btn-ghost text-danger" id="btn-delete-profile" title="Delete selected profile" aria-label="Delete selected profile" hidden>
+									<span aria-hidden="true">🗑️</span>
 								</button>
 								<button type="button" class="btn btn-xs btn-ghost" id="btn-clear-filter" title="Clear all filter rules">
 									<span>Clear</span>
@@ -348,10 +351,10 @@
 					<button type="submit" class="btn-icon" aria-label="Close modal">✕</button>
 				</form>
 			</div>
-			<form id="save-profile-form" class="dialog-body">
+			<form id="save-profile-form" class="dialog-body" aria-labelledby="save-profile-dialog-title">
 				<div class="form-group">
 					<label for="save-profile-name" class="form-label">Profile Name</label>
-					<input type="text" id="save-profile-name" class="form-input" placeholder="e.g. Summer Vacation, 4K Drone Videos..." required autocomplete="off">
+					<input type="text" id="save-profile-name" name="profileName" class="form-input" placeholder="e.g. Summer Vacation, 4K Drone Videos..." required autocomplete="off" enterkeyhint="done" autofocus>
 				</div>
 				<div class="profile-options-summary">
 					<div class="profile-summary-header">Settings to save with this profile:</div>
@@ -365,6 +368,28 @@
 				<div class="dialog-actions">
 					<button type="button" class="btn btn-secondary" id="btn-cancel-save-profile">Cancel</button>
 					<button type="submit" class="btn btn-primary" id="btn-confirm-save-profile">Save Profile</button>
+				</div>
+			</form>
+		</div>
+	</dialog>
+
+	<!-- Rename Profile Dialog -->
+	<dialog id="rename-profile-dialog" closedby="any" aria-labelledby="rename-profile-dialog-title">
+		<div class="dialog-content save-profile-content">
+			<div class="dialog-header">
+				<h3 id="rename-profile-dialog-title">✏️ Rename Profile</h3>
+				<form method="dialog">
+					<button type="submit" class="btn-icon" aria-label="Close modal">✕</button>
+				</form>
+			</div>
+			<form id="rename-profile-form" class="dialog-body" aria-labelledby="rename-profile-dialog-title">
+				<div class="form-group">
+					<label for="rename-profile-name" class="form-label">New Profile Name</label>
+					<input type="text" id="rename-profile-name" name="profileName" class="form-input" placeholder="Enter a new profile name..." required autocomplete="off" enterkeyhint="done" autofocus>
+				</div>
+				<div class="dialog-actions">
+					<button type="button" class="btn btn-secondary" id="btn-cancel-rename-profile">Cancel</button>
+					<button type="submit" class="btn btn-primary" id="btn-confirm-rename-profile">Rename Profile</button>
 				</div>
 			</form>
 		</div>

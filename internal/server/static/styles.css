@@ -1727,9 +1727,10 @@ dialog#asset-dialog::backdrop {
 }
 
 /* ==========================================================================
-   Save Profile Dialog
+   Save & Rename Profile Dialogs
    ========================================================================== */
-dialog#save-profile-dialog {
+dialog#save-profile-dialog,
+dialog#rename-profile-dialog {
 	border: 1px solid var(--border-strong);
 	border-radius: 0.9rem;
 	background: var(--bg-surface);
@@ -1740,7 +1741,8 @@ dialog#save-profile-dialog {
 	box-shadow: 0 20px 45px rgba(0, 0, 0, 0.4);
 }
 
-dialog#save-profile-dialog::backdrop {
+dialog#save-profile-dialog::backdrop,
+dialog#rename-profile-dialog::backdrop {
 	background-color: rgba(15, 23, 42, 0.65);
 	backdrop-filter: blur(3px);
 }

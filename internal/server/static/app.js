@@ -2091,18 +2091,19 @@ function setupDialogLightDismissFallback() {
 
 	// Mandatory fallback for browsers without closedby="any" support
 	if (!('closedBy' in HTMLDialogElement.prototype)) {
+		const outside = (e, dialog) => {
+			const r = dialog.getBoundingClientRect();
+			return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+		};
 		document.querySelectorAll('dialog[closedby="any"]').forEach(dialog => {
-			dialog.addEventListener('click', (event) => {
-				if (event.target !== dialog) return;
-				const rect = dialog.getBoundingClientRect();
-				const isDialogContent = (
-					rect.top <= event.clientY &&
-					event.clientY <= rect.top + rect.height &&
-					rect.left <= event.clientX &&
-					event.clientX <= rect.left + rect.width
-				);
-				if (isDialogContent) return;
-				dialog.close();
+			let pressedOutside = false;
+			dialog.addEventListener('pointerdown', (event) => {
+				pressedOutside = outside(event, dialog);
+			});
+			dialog.addEventListener('pointerup', (event) => {
+				if (pressedOutside && outside(event, dialog)) {
+					dialog.close();
+				}
 			});
 		});
 	}
@@ -2598,9 +2599,13 @@ function isLocalPendingProfileNewer(localProfile, serverProfile) {
 	return localUpdatedAt >= serverUpdatedAt;
 }
 
+function getActiveProfile() {
+	if (!state.activeProfileId) return null;
+	return state.profiles.find(item => item.id === state.activeProfileId) || null;
+}
+
 function renderProfilesDropdown() {
 	const selectEl = document.getElementById('profile-select');
-	const deleteBtn = document.getElementById('btn-delete-profile');
 	const exportBtn = document.getElementById('btn-export-profiles');
 	if (!selectEl) return;
 
@@ -2614,9 +2619,6 @@ function renderProfilesDropdown() {
 	}
 
 	selectEl.value = state.activeProfileId || '';
-	if (deleteBtn) {
-		deleteBtn.hidden = !(state.activeProfileId && state.activeProfileId.startsWith('prof_'));
-	}
 	if (exportBtn) {
 		exportBtn.hidden = state.profiles.length === 0;
 	}
@@ -2710,13 +2712,21 @@ async function handleImportProfilesFile(file) {
 function updateProfileActionLabels() {
 	const saveButton = document.getElementById('btn-save-profile');
 	const discardButton = document.getElementById('btn-discard-profile');
-	const hasActiveProfile = !!(state.activeProfileId && state.activeProfileId.startsWith('prof_'));
-	const profile = hasActiveProfile ? state.profiles.find(item => item.id === state.activeProfileId) : null;
-	const hasUnsavedChanges = hasActiveProfile && isProfileDirty(state.activeProfileId);
-	const needsServerSync = hasActiveProfile && !!(profile && profile.pendingSync);
+	const renameButton = document.getElementById('btn-rename-profile');
+	const deleteButton = document.getElementById('btn-delete-profile');
+	const profile = getActiveProfile();
+	const hasActiveProfile = !!profile;
+	const hasUnsavedChanges = hasActiveProfile && isProfileDirty(profile.id);
+	const needsServerSync = hasActiveProfile && !!profile.pendingSync;
 
 	if (discardButton) {
 		discardButton.hidden = !hasUnsavedChanges;
+	}
+	if (renameButton) {
+		renameButton.hidden = !hasActiveProfile;
+	}
+	if (deleteButton) {
+		deleteButton.hidden = !hasActiveProfile;
 	}
 
 	const selectEl = document.getElementById('profile-select');
@@ -2728,16 +2738,15 @@ function updateProfileActionLabels() {
 	}
 
 	if (!saveButton) return;
+	saveButton.hidden = hasActiveProfile && !hasUnsavedChanges && !needsServerSync;
 	saveButton.classList.toggle('btn-unsaved', hasUnsavedChanges);
 	saveButton.innerHTML = hasActiveProfile
-		? (hasUnsavedChanges
-			? '<span>💾 Save Changes</span>'
-			: (needsServerSync ? '<span>↥ Sync to Server</span>' : '<span>✏️ Rename</span>'))
+		? (hasUnsavedChanges ? '<span>💾 Save Changes</span>' : '<span>↥ Sync to Server</span>')
 		: '<span>💾 Save as Profile</span>';
 	saveButton.title = hasActiveProfile
 		? (hasUnsavedChanges
 			? 'Save the current filter and settings to this profile (Ctrl+S)'
-			: (needsServerSync ? 'Sync this browser-saved profile to the server' : 'Rename the selected profile'))
+			: 'Sync this browser-saved profile to the server')
 		: 'Save the current filter as a new profile (Ctrl+S)';
 }
 
@@ -3105,6 +3114,42 @@ function saveProfilesToLocalStorage(profiles = state.profiles) {
 	}
 }
 
+function getSavedProfilesForStorage(overrideProfile = null) {
+	return state.profiles.map(profile => {
+		if (overrideProfile && profile.id === overrideProfile.id) {
+			return overrideProfile;
+		}
+		const savedSnapshot = savedProfileSnapshots.get(profile.id);
+		if (savedSnapshot !== undefined) {
+			return JSON.parse(savedSnapshot);
+		}
+		return profile;
+	});
+}
+
+function applyRenamedProfileState(profileId, savedCopy) {
+	const profileIndex = state.profiles.findIndex(item => item.id === profileId);
+	if (profileIndex < 0) return false;
+
+	const wasDirty = isProfileDirty(profileId);
+	const nextSnapshotStr = JSON.stringify(savedCopy);
+	savedProfileSnapshots.set(profileId, nextSnapshotStr);
+
+	if (!wasDirty) {
+		state.profiles[profileIndex] = JSON.parse(nextSnapshotStr);
+		return true;
+	}
+
+	const live = state.profiles[profileIndex];
+	live.name = savedCopy.name;
+	live.updatedAt = savedCopy.updatedAt;
+	if (savedCopy.serverBacked) live.serverBacked = true;
+	else delete live.serverBacked;
+	if (savedCopy.pendingSync) live.pendingSync = true;
+	else delete live.pendingSync;
+	return true;
+}
+
 function replaceProfileWithSavedSnapshot(profileId) {
 	const savedSnapshot = savedProfileSnapshots.get(profileId);
 	const profileIndex = state.profiles.findIndex(item => item.id === profileId);
@@ -3399,13 +3444,8 @@ function redoProfileHistory() {
 function applyProfile(profileId) {
 	state.activeProfileId = profileId;
 	updateProfileActionLabels();
-	const deleteBtn = document.getElementById('btn-delete-profile');
 	const selectEl = document.getElementById('profile-select');
 	if (selectEl) selectEl.value = profileId;
-
-	if (deleteBtn) {
-		deleteBtn.hidden = !(profileId && profileId.startsWith('prof_'));
-	}
 
 	if (!profileId) {
 		updateCodeViewers(compileGroupToAST(state.ruleTree), true);
@@ -3484,24 +3524,19 @@ function openSaveProfileModal(asCopy = false) {
 	if (!dialog || !nameInput) return;
 	saveProfileAsCopy = asCopy;
 
-	let currentName = '';
-	if (state.activeProfileId && state.activeProfileId.startsWith('prof_')) {
-		const cur = state.profiles.find(p => p.id === state.activeProfileId);
-		if (cur) currentName = cur.name;
-	}
-	nameInput.value = asCopy ? (currentName ? `${currentName} copy` : '') : currentName;
+	const activeProfile = getActiveProfile();
+	const currentName = activeProfile ? (activeProfile.name || '') : '';
+	nameInput.value = asCopy && currentName ? `${currentName} copy` : '';
+	nameInput.setCustomValidity('');
+
 	const dialogTitle = document.getElementById('save-profile-dialog-title');
 	const confirmButton = document.getElementById('btn-confirm-save-profile');
 	if (dialogTitle) {
-		dialogTitle.textContent = asCopy
-			? '⧉ Save Profile as Copy'
-			: (state.activeProfileId ? '✏️ Rename Profile' : '💾 Save Search Profile');
+		dialogTitle.textContent = asCopy ? '⧉ Save Profile as Copy' : '💾 Save Search Profile';
 	}
 	if (confirmButton) {
 		confirmButton.disabled = false;
-		confirmButton.textContent = asCopy
-			? 'Save Copy'
-			: (state.activeProfileId ? 'Rename Profile' : 'Save Profile');
+		confirmButton.textContent = asCopy ? 'Save Copy' : 'Save Profile';
 	}
 
 	const modeEl = document.getElementById('profile-summary-mode');
@@ -3513,7 +3548,8 @@ function openSaveProfileModal(asCopy = false) {
 	if (togglesEl) togglesEl.textContent = `🎬 Videos: ${state.includeVideos ? 'Included' : 'Excluded'}, Archived: ${state.includeArchived ? 'Included' : 'Excluded'}, Sample: ${state.sampleSize}`;
 
 	dialog.showModal();
-	setTimeout(() => nameInput.focus(), 50);
+	nameInput.focus();
+	nameInput.select();
 }
 
 async function handleSaveProfileSubmit(e) {
@@ -3522,19 +3558,21 @@ async function handleSaveProfileSubmit(e) {
 	const dialog = document.getElementById('save-profile-dialog');
 	const confirmButton = document.getElementById('btn-confirm-save-profile');
 	const name = nameInput ? nameInput.value.trim() : '';
-	if (!name) return;
+	if (!name) {
+		if (nameInput) {
+			nameInput.setCustomValidity('Please enter a profile name.');
+			nameInput.reportValidity();
+			nameInput.focus();
+		}
+		return;
+	}
 
 	const snapshot = getProfileSnapshot();
-	const sourceProfileId = saveProfileAsCopy ? state.activeProfileId : '';
-	const id = !saveProfileAsCopy && state.activeProfileId && state.activeProfileId.startsWith('prof_')
-		? state.activeProfileId
-		: '';
-	const existingProfile = state.profiles.find(p => p.id === id);
-	const copiedFrom = saveProfileAsCopy
-		? (state.profiles.find(p => p.id === state.activeProfileId) || {}).name
-		: '';
+	const activeProfile = getActiveProfile();
+	const sourceProfileId = saveProfileAsCopy && activeProfile ? activeProfile.id : '';
+	const copiedFrom = saveProfileAsCopy && activeProfile ? (activeProfile.name || '') : '';
 	const profileData = {
-		id: id,
+		id: '',
 		name: name,
 		filterJson: snapshot.filterJson,
 		ruleTree: snapshot.ruleTree,
@@ -3546,15 +3584,14 @@ async function handleSaveProfileSubmit(e) {
 		orderByDirection: state.orderByDirection,
 		includeVideos: state.includeVideos,
 		includeArchived: state.includeArchived,
-		createdAt: existingProfile && existingProfile.createdAt ? existingProfile.createdAt : undefined,
 		updatedAt: new Date().toISOString(),
-		history: (existingProfile || {}).history || [{
+		history: [{
 			label: copiedFrom ? `Copied from ${copiedFrom}` : 'Profile saved',
 			detail: '',
 			timestamp: new Date().toISOString(),
 			snapshot
 		}],
-		historyIndex: (existingProfile || {}).historyIndex || 0
+		historyIndex: 0
 	};
 
 	if (confirmButton) confirmButton.disabled = true;
@@ -3584,7 +3621,6 @@ async function handleSaveProfileSubmit(e) {
 			profileData.serverBacked = true;
 		} else {
 			profileData.pendingSync = true;
-			if (existingProfile && existingProfile.serverBacked) profileData.serverBacked = true;
 		}
 
 		const nextProfiles = [...state.profiles];
@@ -3606,6 +3642,7 @@ async function handleSaveProfileSubmit(e) {
 
 		const savedLocally = saveProfilesToLocalStorage(nextProfiles);
 		if (!savedToServer && !savedLocally) {
+			if (dialog) dialog.close();
 			setProfileHistoryStatus('Could not save the profile. Check the server or browser storage and try again.', true);
 			return;
 		}
@@ -3626,11 +3663,118 @@ async function handleSaveProfileSubmit(e) {
 	}
 }
 
+function openRenameProfileModal() {
+	const profile = getActiveProfile();
+	const dialog = document.getElementById('rename-profile-dialog');
+	const nameInput = document.getElementById('rename-profile-name');
+	const confirmButton = document.getElementById('btn-confirm-rename-profile');
+	if (!profile || !dialog || !nameInput) return;
+
+	nameInput.value = profile.name || '';
+	nameInput.setCustomValidity('');
+	if (confirmButton) confirmButton.disabled = false;
+
+	dialog.showModal();
+	nameInput.focus();
+	nameInput.select();
+}
+
+async function handleRenameProfileSubmit(e) {
+	e.preventDefault();
+	const dialog = document.getElementById('rename-profile-dialog');
+	const nameInput = document.getElementById('rename-profile-name');
+	const confirmButton = document.getElementById('btn-confirm-rename-profile');
+	const newName = nameInput ? nameInput.value.trim() : '';
+	if (!newName) {
+		if (nameInput) {
+			nameInput.setCustomValidity('Please enter a profile name.');
+			nameInput.reportValidity();
+			nameInput.focus();
+		}
+		return;
+	}
+
+	const profile = getActiveProfile();
+	if (!profile) {
+		if (dialog && dialog.open) dialog.close();
+		return;
+	}
+	if (newName === profile.name) {
+		if (dialog && dialog.open) dialog.close();
+		return;
+	}
+
+	if (confirmButton) confirmButton.disabled = true;
+	try {
+		const savedSnapshot = savedProfileSnapshots.get(profile.id);
+		const savedCopy = savedSnapshot !== undefined ? JSON.parse(savedSnapshot) : JSON.parse(JSON.stringify(profile));
+		const nowIso = new Date().toISOString();
+		const isServerBacked = !!savedCopy.serverBacked || !savedCopy.pendingSync;
+
+		let renamedOnServer = false;
+		if (isServerBacked) {
+			try {
+				const resp = await fetch(`/api/profiles/${encodeURIComponent(profile.id)}`, {
+					method: 'PATCH',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ name: newName })
+				});
+				if (resp.status === 400) {
+					const errData = await resp.json().catch(() => ({}));
+					if (nameInput) {
+						nameInput.setCustomValidity(errData.error || 'Please enter a valid profile name.');
+						nameInput.reportValidity();
+						nameInput.focus();
+					}
+					return;
+				}
+				if (!resp.ok) throw new Error(`Profile rename failed (${resp.status})`);
+				const data = await resp.json();
+				savedCopy.name = (data.profile && data.profile.name) || newName;
+				savedCopy.updatedAt = (data.profile && data.profile.updatedAt) || nowIso;
+				savedCopy.serverBacked = true;
+				renamedOnServer = true;
+			} catch (err) {
+				console.warn('Renaming profile on server failed:', err);
+				savedCopy.name = newName;
+				savedCopy.updatedAt = nowIso;
+				savedCopy.pendingSync = true;
+			}
+		} else {
+			savedCopy.name = newName;
+			savedCopy.updatedAt = nowIso;
+			savedCopy.pendingSync = true;
+		}
+
+		const profilesToStore = getSavedProfilesForStorage(savedCopy);
+		const savedLocally = saveProfilesToLocalStorage(profilesToStore);
+		if (!renamedOnServer && !savedLocally) {
+			if (dialog && dialog.open) dialog.close();
+			setProfileHistoryStatus('Could not rename the profile. Check the server or browser storage and try again.', true);
+			return;
+		}
+
+		applyRenamedProfileState(profile.id, savedCopy);
+		if (dialog && dialog.open) dialog.close();
+		renderProfilesDropdown();
+		if (isServerBacked && !renamedOnServer) {
+			setProfileHistoryStatus(`Renamed to "${savedCopy.name}" in this browser only; server rename failed.`, true);
+		} else if (!isServerBacked) {
+			setProfileHistoryStatus(`Renamed profile to "${savedCopy.name}" (saved in this browser; Sync to Server when available).`);
+		} else if (savedCopy.pendingSync) {
+			setProfileHistoryStatus(`Renamed profile to "${savedCopy.name}". Filter changes are still pending server sync.`);
+		} else {
+			setProfileHistoryStatus(`Renamed profile to "${savedCopy.name}".`);
+		}
+	} finally {
+		if (confirmButton) confirmButton.disabled = false;
+	}
+}
+
 async function handleDeleteProfile() {
-	if (!state.activeProfileId || !state.activeProfileId.startsWith('prof_')) return;
-	const idToDelete = state.activeProfileId;
-	const profile = state.profiles.find(p => p.id === idToDelete);
+	const profile = getActiveProfile();
 	if (!profile) return;
+	const idToDelete = profile.id;
 	const name = profile.name || 'this profile';
 	const dirtyNotice = isProfileDirty(idToDelete) ? ' Any unsaved changes will also be lost.' : '';
 	if (!confirm(`Are you sure you want to delete profile "${name}"?${dirtyNotice}`)) {
@@ -3685,15 +3829,22 @@ async function handleDeleteProfile() {
 }
 
 function hasPendingProfileSave() {
-	const dialog = document.getElementById('save-profile-dialog');
-	if (!dialog || !dialog.open) return false;
-	if (saveProfileAsCopy) return true;
+	const saveDialog = document.getElementById('save-profile-dialog');
+	if (saveDialog && saveDialog.open) {
+		if (saveProfileAsCopy) return true;
+		const nameInput = document.getElementById('save-profile-name');
+		if (nameInput && nameInput.value.trim()) return true;
+	}
 
-	const nameInput = document.getElementById('save-profile-name');
-	const name = nameInput ? nameInput.value.trim() : '';
-	if (!name) return false;
-	const profile = state.profiles.find(item => item.id === state.activeProfileId);
-	return !profile || profile.name !== name;
+	const renameDialog = document.getElementById('rename-profile-dialog');
+	if (renameDialog && renameDialog.open) {
+		const renameInput = document.getElementById('rename-profile-name');
+		const name = renameInput ? renameInput.value.trim() : '';
+		const profile = getActiveProfile();
+		if (name && profile && profile.name !== name) return true;
+	}
+
+	return false;
 }
 
 function applyTheme(theme, persist = true) {
@@ -3761,9 +3912,13 @@ document.addEventListener('DOMContentLoaded', () => {
 		if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
 		if (event.key.toLowerCase() === 's') {
 			event.preventDefault();
-			const activeProf = state.profiles.find(item => item.id === state.activeProfileId);
-			if (state.activeProfileId && (isActiveProfileDirty() || (activeProf && activeProf.pendingSync))) {
-				saveActiveProfile();
+			const activeProf = getActiveProfile();
+			if (activeProf) {
+				if (isActiveProfileDirty() || activeProf.pendingSync) {
+					saveActiveProfile();
+				} else {
+					setProfileHistoryStatus('No unsaved changes.');
+				}
 			} else {
 				openSaveProfileModal(false);
 			}
@@ -3932,10 +4087,18 @@ document.addEventListener('DOMContentLoaded', () => {
 	const saveProfileBtn = document.getElementById('btn-save-profile');
 	if (saveProfileBtn) {
 		saveProfileBtn.addEventListener('click', () => {
-			const profile = state.profiles.find(item => item.id === state.activeProfileId);
-			if (isActiveProfileDirty() || (profile && profile.pendingSync)) saveActiveProfile();
-			else openSaveProfileModal();
+			const profile = getActiveProfile();
+			if (profile) {
+				if (isActiveProfileDirty() || profile.pendingSync) saveActiveProfile();
+			} else {
+				openSaveProfileModal(false);
+			}
 		});
+	}
+
+	const renameProfileBtn = document.getElementById('btn-rename-profile');
+	if (renameProfileBtn) {
+		renameProfileBtn.addEventListener('click', () => openRenameProfileModal());
 	}
 
 	const copyProfileBtn = document.getElementById('btn-copy-profile');
@@ -4002,6 +4165,10 @@ document.addEventListener('DOMContentLoaded', () => {
 	if (saveProfileForm) {
 		saveProfileForm.addEventListener('submit', handleSaveProfileSubmit);
 	}
+	const saveProfileNameInput = document.getElementById('save-profile-name');
+	if (saveProfileNameInput) {
+		saveProfileNameInput.addEventListener('input', () => saveProfileNameInput.setCustomValidity(''));
+	}
 
 	const cancelSaveProfileBtn = document.getElementById('btn-cancel-save-profile');
 	if (cancelSaveProfileBtn) {
@@ -4014,6 +4181,23 @@ document.addEventListener('DOMContentLoaded', () => {
 	const saveProfileDialog = document.getElementById('save-profile-dialog');
 	if (saveProfileDialog) {
 		saveProfileDialog.addEventListener('close', () => { saveProfileAsCopy = false; });
+	}
+
+	const renameProfileForm = document.getElementById('rename-profile-form');
+	if (renameProfileForm) {
+		renameProfileForm.addEventListener('submit', handleRenameProfileSubmit);
+	}
+	const renameProfileNameInput = document.getElementById('rename-profile-name');
+	if (renameProfileNameInput) {
+		renameProfileNameInput.addEventListener('input', () => renameProfileNameInput.setCustomValidity(''));
+	}
+
+	const cancelRenameProfileBtn = document.getElementById('btn-cancel-rename-profile');
+	if (cancelRenameProfileBtn) {
+		cancelRenameProfileBtn.addEventListener('click', () => {
+			const dialog = document.getElementById('rename-profile-dialog');
+			if (dialog) dialog.close();
+		});
 	}
 
 	// Code Tabs (Filter JSON / Request Body / cURL)

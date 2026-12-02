@@ -22,7 +22,7 @@ A modern, standalone visual filter designer and testing playground for the **Imm
   - Quick-switch between custom saved profiles via a dedicated dropdown, and export/import profiles as JSON files (`⇩ Export` / `⇧ Import`).
   - Profiles remember rule trees, search modes (including Smart Search phrases), target user accounts, sort settings, and video/archive options.
   - Per-profile modification history with undo/redo, persisted alongside profiles.
-  - Changes to a selected profile stay as drafts until **Save Changes** is clicked; switching profiles prompts to save, discard, or cancel. Use **Save as Copy** to save edits as a separate profile without replacing the original.
+  - Changes to a selected profile stay as drafts until **Save Changes** is clicked; switching profiles prompts to save, discard, or cancel. Use **Rename** to rename the selected profile directly, or **Save as Copy** to save edits as a separate profile without replacing the original.
   - Synchronized via backend API (`/api/profiles`) with seamless local browser persistence fallback.
 
 - **⚡ Simultaneous Two-Way JSON Editor**:
@@ -175,6 +175,7 @@ The backend provides a lightweight REST API for the frontend and health checks:
 - `POST /api/search/count`: Computes the total matching asset count asynchronously without blocking thumbnail rendering.
 - `GET /api/profiles`: Lists saved search profiles.
 - `POST /api/profiles`: Creates or updates a search profile.
+- `PATCH /api/profiles/{id}`: Renames a saved search profile.
 - `POST /api/profiles/import`: Imports and upserts a batch of profiles from JSON.
 - `DELETE /api/profiles/{id}`: Deletes a saved search profile.
 - `GET /api/media/{thumbnail|preview|original}/{id}`: Authenticated media proxy streaming assets without exposing credentials to the browser.

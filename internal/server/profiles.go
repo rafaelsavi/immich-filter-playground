@@ -201,6 +201,32 @@ func (ps *profileStore) SaveBatch(incoming []SearchProfile) ([]SearchProfile, er
 	return profiles, nil
 }
 
+func (ps *profileStore) Rename(id, newName string) (SearchProfile, bool, error) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	profiles, err := ps.readAllLocked()
+	if err != nil {
+		return SearchProfile{}, false, err
+	}
+
+	for i := range profiles {
+		if profiles[i].ID == id {
+			profiles[i].Name = newName
+			profiles[i].UpdatedAt = time.Now().UTC()
+			out, err := json.MarshalIndent(profiles, "", "  ")
+			if err != nil {
+				return SearchProfile{}, false, err
+			}
+			if err := writeFileAtomic(ps.filePath, out, 0644); err != nil {
+				return SearchProfile{}, false, err
+			}
+			return profiles[i], true, nil
+		}
+	}
+	return SearchProfile{}, false, nil
+}
+
 func (ps *profileStore) Delete(id string) (bool, error) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -340,6 +366,37 @@ func (s *Server) handleImportProfiles(w http.ResponseWriter, r *http.Request) {
 		"profiles": allProfiles,
 		"imported": len(sanitized),
 	})
+}
+
+func (s *Server) handleRenameProfile(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Profile ID is required"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	var payload struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid rename payload: " + err.Error()})
+		return
+	}
+	name := strings.TrimSpace(payload.Name)
+	if name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Profile name is required"})
+		return
+	}
+	renamed, found, err := s.profiles.Rename(id, name)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Renaming profile failed: " + err.Error()})
+		return
+	}
+	if !found {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Profile not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"profile": renamed})
 }
 
 func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {

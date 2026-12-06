@@ -55,6 +55,8 @@ const state = {
 let searchDebounceTimer = null;
 let activeSearchController = null;
 let searchSequenceId = 0;
+let toastHideTimer = null;
+let isRefreshingAll = false;
 const PROFILE_HISTORY_LIMIT = 50;
 let profileHistoryApplying = false;
 const savedProfileSnapshots = new Map();
@@ -78,6 +80,37 @@ function escapeHtml(str) {
 		.replace(/>/g, '&gt;')
 		.replace(/"/g, '&quot;')
 		.replace(/'/g, '&#39;');
+}
+
+function showToast(message, variant = 'success', durationMs = 2800) {
+	const toast = document.getElementById('app-toast');
+	if (!toast) return;
+
+	if (toastHideTimer) {
+		clearTimeout(toastHideTimer);
+		toastHideTimer = null;
+	}
+
+	toast.textContent = message;
+	const variants = ['app-toast--success', 'app-toast--warning', 'app-toast--error'];
+	if (toast.classList && typeof toast.classList.remove === 'function' && typeof toast.classList.add === 'function') {
+		toast.classList.remove(...variants);
+		toast.classList.add(`app-toast--${variant}`, 'is-visible');
+	} else if (toast.classList && typeof toast.classList.toggle === 'function') {
+		variants.forEach(cls => toast.classList.toggle(cls, cls === `app-toast--${variant}`));
+		toast.classList.toggle('is-visible', true);
+	}
+	toast.hidden = false;
+
+	toastHideTimer = setTimeout(() => {
+		toastHideTimer = null;
+		if (toast.classList && typeof toast.classList.remove === 'function') {
+			toast.classList.remove('is-visible');
+		} else if (toast.classList && typeof toast.classList.toggle === 'function') {
+			toast.classList.toggle('is-visible', false);
+		}
+		toast.hidden = true;
+	}, durationMs);
 }
 
 function escapeJsString(str) {
@@ -2474,13 +2507,13 @@ async function runLiveSearch(filterJsonStr) {
 		// Nothing to search for yet; show a hint instead of an error.
 		renderSearchResults({ assets: [], total: 0, totalExact: true });
 		if (countBadge) countBadge.textContent = 'Type a phrase and press Enter';
-		return;
+		return { ok: true, skipped: true };
 	}
 	if (state.invertQuery && state.lastCompileContradiction) {
 		state.lastRequestBodyJson = '{}';
 		updateRequestAndCurlPreviews();
 		renderSearchResults({ assets: [], total: 0, totalExact: true, countPending: false });
-		return;
+		return { ok: true, skipped: true };
 	}
 	if (countBadge) countBadge.textContent = 'Searching Immich...';
 
@@ -2510,19 +2543,21 @@ async function runLiveSearch(filterJsonStr) {
 		const data = await resp.json();
 		// If a newer search was dispatched while this request was in flight, ignore stale response
 		if (thisSeq !== searchSequenceId) {
-			return;
+			return { ok: false, aborted: true };
 		}
 		renderSearchResults(data);
 		// Thumbnails are already on screen; the exact total is fetched separately.
 		if (data.countPending && !data.error) {
 			fetchSearchCount(payload, thisSeq, controller);
 		}
+		return { ok: !data.error, skipped: false, error: data.error || null };
 	} catch (err) {
 		// If aborted or superseded by a newer search, drop silent without error
 		if (thisSeq !== searchSequenceId || err.name === 'AbortError') {
-			return;
+			return { ok: false, aborted: true };
 		}
 		renderSearchResults({ error: err.message || 'Network request failed' });
+		return { ok: false, skipped: false, error: err.message || 'Network request failed' };
 	}
 }
 
@@ -3093,7 +3128,15 @@ async function fetchMetadataForUser(user, forceRefresh = false) {
 	const method = forceRefresh ? 'POST' : 'GET';
 	try {
 		const resp = await fetch(endpoint + query, { method });
-		const data = await resp.json();
+		let data = {};
+		try {
+			data = await resp.json();
+		} catch (_) {
+			if (resp.ok !== false) throw _;
+		}
+		if (resp.ok === false) {
+			return { ok: false, warnings: Array.isArray(data.warnings) ? data.warnings : [], error: data.error || `HTTP ${resp.status}` };
+		}
 		if (data.metadata) state.metadata = data.metadata;
 		if (data.accountHealth) {
 			const healthMap = {};
@@ -3116,8 +3159,52 @@ async function fetchMetadataForUser(user, forceRefresh = false) {
 			}
 		}
 		renderRuleTree();
+		return { ok: true, warnings: Array.isArray(data.warnings) ? data.warnings : [] };
 	} catch (e) {
 		console.warn('Metadata fetch failed:', e);
+		return { ok: false, warnings: [], error: e && e.message ? e.message : 'Metadata fetch failed' };
+	}
+}
+
+async function refreshMetadataAndResults() {
+	if (isRefreshingAll) return null;
+	isRefreshingAll = true;
+
+	const refreshBtn = document.getElementById('btn-refresh-meta');
+	const origHtml = refreshBtn ? refreshBtn.innerHTML : '';
+	if (refreshBtn) {
+		refreshBtn.disabled = true;
+		refreshBtn.innerHTML = '<span>↻ Refreshing...</span>';
+	}
+
+	try {
+		const metaResult = await fetchMetadataForUser(state.selectedUser, true);
+		const compiled = compileRuleTree(state.ruleTree, { invert: state.invertQuery });
+		state.lastCompileContradiction = compiled.isContradiction;
+		state.lastCompileWarnings = compiled.warnings;
+		const searchResult = await runLiveSearch(JSON.stringify(compiled.ast));
+
+		if (!metaResult.ok || (!searchResult.ok && !searchResult.aborted)) {
+			showToast('Refresh failed — check connection or warnings', 'error');
+		} else if (searchResult.skipped) {
+			if (metaResult.warnings.length > 0) {
+				showToast('Metadata refreshed (with warnings)', 'warning');
+			} else {
+				showToast('Metadata refreshed', 'success');
+			}
+		} else if (metaResult.warnings.length > 0) {
+			showToast('Refreshed metadata & results (with warnings)', 'warning');
+		} else {
+			showToast('Refreshed metadata & search results', 'success');
+		}
+
+		return { metaResult, searchResult };
+	} finally {
+		isRefreshingAll = false;
+		if (refreshBtn) {
+			refreshBtn.disabled = false;
+			refreshBtn.innerHTML = origHtml;
+		}
 	}
 }
 
@@ -4851,19 +4938,11 @@ document.addEventListener('DOMContentLoaded', () => {
 		});
 	}
 
-	// Refresh metadata button
+	// Refresh metadata and live search results button
 	const refreshBtn = document.getElementById('btn-refresh-meta');
 	if (refreshBtn) {
-		refreshBtn.addEventListener('click', async () => {
-			refreshBtn.disabled = true;
-			const origText = refreshBtn.innerHTML;
-			refreshBtn.innerHTML = '<span>↻ Loading...</span>';
-			try {
-				await fetchMetadataForUser(state.selectedUser, true);
-			} finally {
-				refreshBtn.disabled = false;
-				refreshBtn.innerHTML = origText;
-			}
+		refreshBtn.addEventListener('click', () => {
+			refreshMetadataAndResults();
 		});
 	}
 

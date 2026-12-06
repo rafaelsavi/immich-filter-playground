@@ -2258,3 +2258,58 @@ dialog#connection-dialog::backdrop {
 	padding: 0.65rem 0.85rem;
 	border-radius: 0.35rem;
 }
+
+/* ==========================================================================
+   Status Toast
+   ========================================================================== */
+
+.app-toast {
+	position: fixed;
+	bottom: 1.25rem;
+	right: 1.25rem;
+	z-index: 1000;
+	max-width: min(24rem, calc(100vw - 2rem));
+	padding: 0.65rem 1rem;
+	border-radius: 0.65rem;
+	border: 1px solid var(--border-strong);
+	background: var(--bg-surface);
+	color: var(--text-primary);
+	font-size: 0.85rem;
+	font-weight: 600;
+	box-shadow: 0 10px 25px rgba(15, 23, 42, 0.16);
+	opacity: 0;
+	transform: translateY(0.5rem);
+	transition: opacity 0.18s ease, transform 0.18s ease;
+	pointer-events: none;
+}
+
+.app-toast[hidden] {
+	display: none;
+}
+
+.app-toast.is-visible {
+	opacity: 1;
+	transform: translateY(0);
+}
+
+.app-toast--success {
+	border-color: rgba(16, 185, 129, 0.45);
+	border-left: 4px solid #10b981;
+}
+
+.app-toast--warning {
+	border-color: rgba(245, 158, 11, 0.45);
+	border-left: 4px solid #f59e0b;
+}
+
+.app-toast--error {
+	border-color: rgba(239, 68, 68, 0.45);
+	border-left: 4px solid #ef4444;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.app-toast {
+		transition: none;
+		transform: none;
+	}
+}

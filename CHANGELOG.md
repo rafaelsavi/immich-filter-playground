@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The version is centrally maintained in `pyproject.toml` and injected into Go builds.
 
+## [1.10.2] - 2026-12-06
+
+### Fixed
+- **Preserved Group `ANY`/`ALL` Combiners When Moving, Grouping, and Ungrouping**: Grouping all items of a group or items from emptied source subgroups, moving all items out of a sole/nested wrapper subgroup into its parent, and ungrouping a sole child subgroup now carry over the original `ANY (OR)` / `ALL (AND)` combiner instead of resetting to `ALL (AND)`, while recursively pruning emptied nested wrapper groups and preserving accurate Modification History labels.
+
 ## [1.10.1] - 2026-12-06
 
 ### Changed

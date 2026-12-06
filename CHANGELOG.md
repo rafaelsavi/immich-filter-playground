@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The version is centrally maintained in `pyproject.toml` and injected into Go builds.
 
+## [1.10.1] - 2026-12-06
+
+### Changed
+- **Unified Top-Bar Refresh (`↻ Refresh`)**: Renamed the top-bar `↻ Metadata` button to `↻ Refresh` and updated it to flush the server metadata/count cache, reload Immich filter options (People, Albums, Tags, Locations, Cameras), and immediately re-run the active Live Assets search.
+
+### Added
+- **Refresh Status Toast & Tests**: Added a live-region status toast (`#app-toast`) with success, warning, and error feedback indicating whether both metadata and search results refreshed (or metadata only when Smart Search has no query), along with Node unit test coverage in `web_tests/refresh.test.js`.
+
 ## [1.10.0] - 2026-12-02
 
 ### Added

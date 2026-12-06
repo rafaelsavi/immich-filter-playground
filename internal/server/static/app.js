@@ -272,7 +272,7 @@ window.rtAddRule = function(groupId, defaultField) {
 window.rtAddGroup = function(groupId) {
 	const group = findNode(state.ruleTree, groupId);
 	if (!group || group.type !== 'group') return;
-	const childCombiner = group.combiner === 'AND' ? 'OR' : 'AND';
+	const childCombiner = (group.combiner || 'AND').toUpperCase() === 'AND' ? 'OR' : 'AND';
 	group.children.push({
 		id: generateNodeId('g'),
 		type: 'group',
@@ -447,15 +447,23 @@ function getEffectiveSelection(tree, selectedIds) {
 	return result;
 }
 
-// Removes non-root groups that were emptied by a move.
+// Removes non-root groups that were emptied by a move (walking up emptied ancestors)
+// and returns the removed group nodes.
 function pruneEmptiedGroups(tree, candidateIds) {
-	for (const id of candidateIds) {
-		if (id === tree.id) continue;
-		const info = findGroupAndIndex(tree, id);
-		if (info && info.node.type === 'group' && info.node.children.length === 0) {
+	const pruned = [];
+	const seen = new Set();
+	for (const startId of candidateIds) {
+		let currentId = startId;
+		while (currentId && currentId !== tree.id && !seen.has(currentId)) {
+			const info = findGroupAndIndex(tree, currentId);
+			if (!info || info.node.type !== 'group' || info.node.children.length > 0) break;
+			seen.add(currentId);
 			info.parent.children.splice(info.index, 1);
+			pruned.push(info.node);
+			currentId = info.parent.id;
 		}
 	}
+	return pruned;
 }
 
 // Wraps the selected nodes into a new subgroup placed inside their deepest common
@@ -474,26 +482,43 @@ function groupNodesIntoSubgroup(tree, selectedIds) {
 	const firstPath = paths[0];
 	const anchorId = depth < firstPath.length ? firstPath[depth].id : nodes[0].id;
 
-	const isAnd = (lca.combiner || 'AND').toUpperCase() === 'AND';
+	const lcaCombiner = (lca.combiner || 'AND').toUpperCase();
 	const newGroup = {
 		id: generateNodeId('g'),
 		type: 'group',
-		combiner: isAnd ? 'OR' : 'AND',
+		combiner: lcaCombiner === 'AND' ? 'OR' : 'AND',
 		children: []
 	};
 	const anchorIndex = lca.children.findIndex(child => child.id === anchorId);
 	lca.children.splice(anchorIndex < 0 ? lca.children.length : anchorIndex, 0, newGroup);
 
-	const sourceParents = new Set();
+	const sourceParents = new Map();
 	for (const node of nodes) {
 		const info = findGroupAndIndex(tree, node.id);
 		if (!info) continue;
-		sourceParents.add(info.parent.id);
+		sourceParents.set(info.parent.id, info.parent);
 		info.parent.children.splice(info.index, 1);
 		newGroup.children.push(node);
 	}
 	sourceParents.delete(newGroup.id);
-	pruneEmptiedGroups(tree, sourceParents);
+	const pruned = pruneEmptiedGroups(tree, sourceParents.keys());
+	const prunedSources = pruned.filter(g => sourceParents.has(g.id));
+
+	// Preserve the original combiner instead of flipping it when all selected items
+	// came from emptied source group(s) sharing one combiner, or when wrapping
+	// everything in the LCA (leaving newGroup as its sole child).
+	const allFromPrunedSources = sourceParents.size > 0 && prunedSources.length === sourceParents.size;
+	if (allFromPrunedSources) {
+		const combiners = new Set(prunedSources.map(g => (g.combiner || 'AND').toUpperCase()));
+		if (combiners.size === 1) {
+			newGroup.combiner = [...combiners][0];
+		} else if (lca.children.length === 1 && lca.children[0] === newGroup) {
+			newGroup.combiner = lcaCombiner;
+		}
+	} else if (lca.children.length === 1 && lca.children[0] === newGroup) {
+		newGroup.combiner = lcaCombiner;
+	}
+
 	return newGroup;
 }
 
@@ -532,23 +557,40 @@ function moveNodesToGroup(tree, selectedIds, targetGroupId) {
 	});
 	if (forbidden.has(target.id)) return false;
 
-	const sourceParents = new Set();
+	const targetHadChildrenBefore = target.children.length > 0;
+	const sourceParents = new Map();
 	for (const node of nodes) {
 		const info = findGroupAndIndex(tree, node.id);
 		if (!info) continue;
-		sourceParents.add(info.parent.id);
+		sourceParents.set(info.parent.id, info.parent);
 		info.parent.children.splice(info.index, 1);
 		target.children.push(node);
 	}
 	sourceParents.delete(target.id);
-	pruneEmptiedGroups(tree, sourceParents);
+	const pruned = pruneEmptiedGroups(tree, sourceParents.keys());
+	const prunedSources = pruned.filter(g => sourceParents.has(g.id));
+
+	// If target previously only wrapped the emptied source group(s) (so every
+	// remaining child is one of the moved nodes) and all pruned source groups shared
+	// one combiner, carry that combiner onto target so ANY/ALL is not lost.
+	if (targetHadChildrenBefore && target.children.length === nodes.length && prunedSources.length > 0) {
+		const combiners = new Set(prunedSources.map(g => (g.combiner || 'AND').toUpperCase()));
+		if (combiners.size === 1) {
+			target.combiner = [...combiners][0];
+		}
+	}
 	return true;
 }
 
 // Replaces a subgroup with its children, in place.
+// When the subgroup was the parent's sole child, carry its combiner up to the
+// parent so ungrouping a wrapper does not reset ANY/ALL.
 function ungroupNode(tree, groupId) {
 	const info = findGroupAndIndex(tree, groupId);
 	if (!info || info.node.type !== 'group') return false;
+	if (info.parent.children.length === 1) {
+		info.parent.combiner = (info.node.combiner || 'AND').toUpperCase();
+	}
 	info.parent.children.splice(info.index, 1, ...(info.node.children || []));
 	return true;
 }
@@ -3803,7 +3845,13 @@ function getHistoryFilterChange(previousTree, nextTree, includeMetadata = false)
 		};
 	}
 
-	if (groupChanges.length === 1 && !added.length && !removed.length && !changed.length) {
+	const details = [];
+	const movedRules = [...next.rules.values()].filter(rule =>
+		previous.rules.has(rule.id) && previous.parents.get(rule.id) !== next.parents.get(rule.id));
+	const createdGroups = [...next.groups.keys()].filter(id => !previous.groups.has(id)).length;
+	const removedGroups = [...previous.groups.keys()].filter(id => !next.groups.has(id)).length;
+
+	if (groupChanges.length === 1 && !added.length && !removed.length && !changed.length && !movedRules.length && !createdGroups && !removedGroups) {
 		const group = groupChanges[0];
 		const oldGroup = previous.groups.get(group.id);
 		return {
@@ -3812,12 +3860,7 @@ function getHistoryFilterChange(previousTree, nextTree, includeMetadata = false)
 		};
 	}
 
-	const details = [];
-	const movedRules = [...next.rules.values()].filter(rule =>
-		previous.rules.has(rule.id) && previous.parents.get(rule.id) !== next.parents.get(rule.id));
-	const createdGroups = [...next.groups.keys()].filter(id => !previous.groups.has(id)).length;
-	const removedGroups = [...previous.groups.keys()].filter(id => !next.groups.has(id)).length;
-	if (!added.length && !removed.length && !changed.length && !groupChanges.length) {
+	if (!added.length && !removed.length && !changed.length) {
 		const structure = [];
 		if (movedRules.length) structure.push(`Moved ${summarizeHistoryRules(movedRules, includeMetadata)}`);
 		if (createdGroups) structure.push(`${createdGroups} subgroup${createdGroups === 1 ? '' : 's'} created`);

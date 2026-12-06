@@ -236,6 +236,143 @@ test('moveNodesToGroup refuses to move a group into itself and prunes emptied gr
 	assert.deepEqual(out.ids, [target.id], 'emptied source group is removed');
 });
 
+test('groupNodesIntoSubgroup preserves combiner when wrapping all children of a group or emptied sources', () => {
+	// 1. Wrapping all children of an OR root preserves OR
+	const a = rule('country', 'in', ['A']);
+	const b = rule('country', 'in', ['B']);
+	sandbox.__tree = JSON.parse(JSON.stringify(group('OR', [a, b])));
+	sandbox.__ids = [a.id, b.id];
+	const orRoot = JSON.parse(vm.runInContext(
+		'(() => { const g = groupNodesIntoSubgroup(__tree, new Set(__ids)); return JSON.stringify({ g, tree: __tree }); })()',
+		sandbox
+	));
+	assert.equal(orRoot.g.combiner, 'OR');
+	assert.deepEqual(orRoot.g.children.map(n => n.id), [a.id, b.id]);
+
+	// 2. Wrapping all children of an AND root preserves AND
+	sandbox.__tree = JSON.parse(JSON.stringify(group('AND', [a, b])));
+	const andRoot = JSON.parse(vm.runInContext(
+		'(() => { const g = groupNodesIntoSubgroup(__tree, new Set(__ids)); return JSON.stringify({ g, tree: __tree }); })()',
+		sandbox
+	));
+	assert.equal(andRoot.g.combiner, 'AND');
+
+	// 3. Wrapping all children of an OR subgroup inside an AND root preserves OR
+	const c = rule('favorite', 'true', true);
+	const subOr = group('OR', [a, b]);
+	sandbox.__tree = JSON.parse(JSON.stringify(group('AND', [subOr, c])));
+	const nestedSub = JSON.parse(vm.runInContext(
+		'(() => { const g = groupNodesIntoSubgroup(__tree, new Set(__ids)); return JSON.stringify({ g, tree: __tree }); })()',
+		sandbox
+	));
+	assert.equal(nestedSub.g.combiner, 'OR');
+	assert.deepEqual(nestedSub.tree.children.map(n => n.id), [subOr.id, c.id]);
+	assert.deepEqual(nestedSub.tree.children[0].children.map(n => n.id), [nestedSub.g.id]);
+
+	// 4. Grouping items from emptied OR subgroups under an OR LCA preserves OR
+	const d = rule('city', 'in', ['D']);
+	const sub1 = group('OR', [a]);
+	const sub2 = group('OR', [b]);
+	sandbox.__tree = JSON.parse(JSON.stringify(group('OR', [sub1, sub2, d])));
+	const emptiedOr = JSON.parse(vm.runInContext(
+		'(() => { const g = groupNodesIntoSubgroup(__tree, new Set(__ids)); return JSON.stringify({ g, tree: __tree }); })()',
+		sandbox
+	));
+	assert.equal(emptiedOr.g.combiner, 'OR');
+	assert.deepEqual(emptiedOr.tree.children.map(n => n.id), [emptiedOr.g.id, d.id]);
+});
+
+test('ungroupNode carries sole-child combiner to parent while keeping parent combiner when siblings exist', () => {
+	const a = rule('country', 'in', ['A']);
+	const b = rule('country', 'in', ['B']);
+	const soleOr = group('OR', [a, b]);
+	sandbox.__tree = JSON.parse(JSON.stringify(group('AND', [soleOr])));
+	sandbox.__gid = soleOr.id;
+	const soleOut = JSON.parse(vm.runInContext(
+		'(() => { const ok = ungroupNode(__tree, __gid); return JSON.stringify({ ok, tree: __tree }); })()',
+		sandbox
+	));
+	assert.equal(soleOut.ok, true);
+	assert.equal(soleOut.tree.combiner, 'OR');
+	assert.deepEqual(soleOut.tree.children.map(n => n.id), [a.id, b.id]);
+
+	// With siblings remaining, parent keeps its own combiner
+	const c = rule('favorite', 'true', true);
+	const sibOr = group('OR', [a, b]);
+	sandbox.__tree = JSON.parse(JSON.stringify(group('AND', [sibOr, c])));
+	sandbox.__gid = sibOr.id;
+	const sibOut = JSON.parse(vm.runInContext(
+		'(() => { const ok = ungroupNode(__tree, __gid); return JSON.stringify({ ok, tree: __tree }); })()',
+		sandbox
+	));
+	assert.equal(sibOut.ok, true);
+	assert.equal(sibOut.tree.combiner, 'AND');
+	assert.deepEqual(sibOut.tree.children.map(n => n.id), [a.id, b.id, c.id]);
+});
+
+test('moveNodesToGroup preserves combiners on wrapper parents, nested wrappers, moved subgroups, and empty targets', () => {
+	const a = rule('country', 'in', ['A']);
+	const b = rule('country', 'in', ['B']);
+
+	// 1. Moving all items out of sole OR subgroup to wrapper AND root carries OR to root
+	const subOr = group('OR', [a, b]);
+	const root1 = group('AND', [subOr]);
+	sandbox.__tree = JSON.parse(JSON.stringify(root1));
+	sandbox.__ids = [a.id, b.id];
+	sandbox.__targetId = root1.id;
+	const wrapOut = JSON.parse(vm.runInContext(
+		'(() => { const ok = moveNodesToGroup(__tree, new Set(__ids), __targetId); return JSON.stringify({ ok, tree: __tree }); })()',
+		sandbox
+	));
+	assert.equal(wrapOut.ok, true);
+	assert.equal(wrapOut.tree.combiner, 'OR');
+	assert.deepEqual(wrapOut.tree.children.map(n => n.id), [a.id, b.id]);
+
+	// 2. Moving all items out of nested emptied wrapper groups walks up and carries OR
+	const innerOr = group('OR', [a, b]);
+	const midAnd = group('AND', [innerOr]);
+	const root2 = group('AND', [midAnd]);
+	sandbox.__tree = JSON.parse(JSON.stringify(root2));
+	sandbox.__targetId = root2.id;
+	const nestedWrapOut = JSON.parse(vm.runInContext(
+		'(() => { const ok = moveNodesToGroup(__tree, new Set(__ids), __targetId); return JSON.stringify({ ok, tree: __tree }); })()',
+		sandbox
+	));
+	assert.equal(nestedWrapOut.ok, true);
+	assert.equal(nestedWrapOut.tree.combiner, 'OR');
+	assert.deepEqual(nestedWrapOut.tree.children.map(n => n.id), [a.id, b.id]);
+
+	// 3. Moving an OR subgroup into another group preserves the subgroup's own OR combiner
+	const movedSub = group('OR', [a, b]);
+	const srcGroup = group('AND', [movedSub]);
+	const dstGroup = group('AND', [rule('favorite', 'true', true)]);
+	const root3 = group('AND', [srcGroup, dstGroup]);
+	sandbox.__tree = JSON.parse(JSON.stringify(root3));
+	sandbox.__movedSubId = movedSub.id;
+	sandbox.__dstId = dstGroup.id;
+	const movedGroupOut = JSON.parse(vm.runInContext(
+		'(() => { const ok = moveNodesToGroup(__tree, new Set([__movedSubId]), __dstId); return JSON.stringify({ ok, tree: __tree }); })()',
+		sandbox
+	));
+	assert.equal(movedGroupOut.ok, true);
+	assert.equal(movedGroupOut.tree.children.length, 1);
+	const movedNode = movedGroupOut.tree.children[0].children.find(c => c.id === movedSub.id);
+	assert.equal(movedNode.combiner, 'OR');
+
+	// 4. Moving from an AND subgroup into an explicitly empty OR target does NOT overwrite target's OR
+	const srcAnd = group('AND', [a]);
+	const emptyOrTarget = group('OR', []);
+	sandbox.__tree = JSON.parse(JSON.stringify(group('AND', [srcAnd, emptyOrTarget])));
+	sandbox.__aId = a.id;
+	sandbox.__targetId = emptyOrTarget.id;
+	const emptyTargetOut = JSON.parse(vm.runInContext(
+		'(() => { const ok = moveNodesToGroup(__tree, new Set([__aId]), __targetId); return JSON.stringify({ ok, tree: __tree }); })()',
+		sandbox
+	));
+	assert.equal(emptyTargetOut.ok, true);
+	assert.equal(emptyTargetOut.tree.children[0].combiner, 'OR');
+});
+
 test('new fields created_date, original_path, and file_size compile and round-trip', () => {
 	const tree = group('AND', [
 		rule('created_date', 'between', '', { dateAfter: '2026-03-01', dateBefore: '2026-03-15' }),
@@ -611,4 +748,29 @@ test('getHistoryDescription reports query inversion toggles', () => {
 	assert.equal(descOn.label, 'Inverted query');
 	const descOff = call('getHistoryDescription', { ruleTree: tree, invertQuery: true }, { ruleTree: tree, invertQuery: false });
 	assert.equal(descOff.label, 'Removed query inversion');
+});
+
+test('getHistoryDescription labels sole-subgroup ungroup as Ungrouped conditions and pure logic toggle as Changed filter logic', () => {
+	const a = rule('country', 'in', ['A']);
+	const b = rule('country', 'in', ['B']);
+	const beforeUngroup = {
+		id: 'root',
+		type: 'group',
+		combiner: 'AND',
+		children: [{ id: 'g_sub', type: 'group', combiner: 'OR', children: [a, b] }]
+	};
+	const afterUngroup = {
+		id: 'root',
+		type: 'group',
+		combiner: 'OR',
+		children: [a, b]
+	};
+	const ungroupDesc = call('getHistoryDescription', { ruleTree: beforeUngroup }, { ruleTree: afterUngroup });
+	assert.equal(ungroupDesc.label, 'Ungrouped conditions');
+
+	const beforeToggle = { id: 'root', type: 'group', combiner: 'AND', children: [a, b] };
+	const afterToggle = { id: 'root', type: 'group', combiner: 'OR', children: [a, b] };
+	const toggleDesc = call('getHistoryDescription', { ruleTree: beforeToggle }, { ruleTree: afterToggle });
+	assert.equal(toggleDesc.label, 'Changed filter logic');
+	assert.equal(toggleDesc.detail, 'AND → OR');
 });
